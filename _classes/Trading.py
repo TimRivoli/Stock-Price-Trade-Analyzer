@@ -103,6 +103,8 @@ class Portfolio:
 		self._initialValue = totalFunds
 		self._current_position_id = 0
 		self._commision_cost = 0
+		self.regulatoryFees = False	#6.30 _RF: sells pay the SEC Section 31 fee ($20.60 per $1M of principal) and the FINRA TAF ($0.000166 per share, max $8.30 per trade)
+		self.tradeCostPct = 0.0		#6.30 _TC: each fill pays this fraction of its value (buys fill above, sells below the price)
 		self._asset_value = 0
 		self._total_cash = totalFunds
 		self._cash_committed_to_orders = 0
@@ -177,11 +179,12 @@ class Portfolio:
 				continue
 
 			availableCash = (self._total_cash - self._cash_committed_to_orders) + committed_this_order
-			actualCost = order.cost_at_price(price, self._commision_cost)			
+			fill = price * (1 + self.tradeCostPct)	#6.30 _TC
+			actualCost = order.cost_at_price(fill, self._commision_cost)			
 			if actualCost > availableCash and order.marketOrder: # Market orders may need to shrink units to avoid negative cash
 				self._print(f" CheckOrders: Adjusting market buy units for {ticker} at {price}")
-				order.adjust_units_for_cash(price, availableCash, self._commision_cost)
-				actualCost = order.cost_at_price(price, self._commision_cost)
+				order.adjust_units_for_cash(fill, availableCash, self._commision_cost)
+				actualCost = order.cost_at_price(fill, self._commision_cost)
 
 			if order.units <= 0 or (actualCost > availableCash and not order.unfunded):
 				self._print(f" CheckOrders: Cannot afford any {ticker} at {price}... canceling Buy on {FormatDate(dateChecked)}")
@@ -190,7 +193,7 @@ class Portfolio:
 				continue
 
 			# Execute Buy -> returns a Position
-			pos = order.execute(price, dateChecked)
+			pos = order.execute(fill, dateChecked)
 			if pos is not None:
 				self._print(f" CheckOrders: {ticker} purchased {pos.units} for {price} on {FormatDate(dateChecked)}")
 				self._cash_committed_to_orders -= committed_this_order
@@ -212,8 +215,9 @@ class Portfolio:
 				pos.expire_sell()
 				continue
 			if pos.is_sell_executable(price):
-				proceeds = pos.execute_sell(price, dateChecked, self._commision_cost)
+				proceeds = pos.execute_sell(price * (1 - self.tradeCostPct), dateChecked, self._commision_cost)	#6.30 _TC
 				if proceeds > 0:
+					if self.regulatoryFees: proceeds -= proceeds * 20.60e-6 + min(pos.units * 0.000166, 8.30)	#6.30 _RF
 					self._total_cash += proceeds
 					net_profit = ((pos.sellPrice - pos.purchasePrice) * pos.units) - self._commision_cost * 2
 					self._print(f" Ticker: {pos.ticker} sold for {pos.sellPrice} on {FormatDate(dateChecked)} net profit ${net_profit})")
@@ -1228,9 +1232,21 @@ class ExtensiveTesting:
 		if not data.get("dmaWeight", False): data.pop("dmaWeight", None)	#only sent when on
 		if data.get("riskOffExposure", 1.0) >= 1.0: data.pop("riskOffExposure", None)	#5.6 fields: only sent when not the default
 		if not data.get("adaptiveStockCount", 0): data.pop("adaptiveStockCount", None)
+		if not data.get("blendMaxPicks", 0): data.pop("blendMaxPicks", None)	#6.20: only sent when set
+		if not data.get("weightCap", 0): data.pop("weightCap", None)	#6.20: only sent when on
+		if not data.get("diversifierShare", 0):	#6.23 fields: only sent when on
+			for k in ("diversifierShare", "diversifierCount", "diversifierDaily", "diversifierPoolPct", "diversifierWindow", "diversifierLookback", "diversifierStateShares", "diversifierDispersionPct", "diversifierPoolLow", "diversifierMomentum"): data.pop(k, None)
+		if not data.get("postBearIndexDays", 0):	#6.21 fields: only sent when on
+			for k in ("postBearIndexDays", "postBearMinRiskOff", "postBearIndexFrom"): data.pop(k, None)
 		#marketStateVersion: always sent (6.2: the default is 4.8, so a dropped 4.6/4.7 would read as 4.8)
 		if data.get("riskOffSignal", "index") == "index": data.pop("riskOffSignal", None)	#5.9 fields: only sent when not the default
 		if not data.get("postManiaDays", 0): data.pop("postManiaDays", None)
+		if not data.get("maniaGapPct", 0): data.pop("maniaGapPct", None)	#6.28
+		if not data.get("meltupSpread", False): data.pop("meltupSpread", None)	#6.29
+		if not data.get("momentumSort", ""): data.pop("momentumSort", None)	#6.30
+		if not data.get("clusterCap", 0): data.pop("clusterCap", None); data.pop("clusterCorr", None)	#6.31
+		if not data.get("tradeCostPct", 0): data.pop("tradeCostPct", None)	#6.30
+		if not data.get("regulatoryFees", False): data.pop("regulatoryFees", None)	#6.30
 		if not data.get("riskOffSmooth", 0): data.pop("riskOffSmooth", None)	#6.12: only sent when on
 		if abs(data.get("rateLimitPct", 0.20) - 0.20) < 1e-9: data.pop("rateLimitPct", None)	#6.13: only sent when not the default
 		if not data.get("swingFraction", 0):	#6.15 fields: only sent when on
@@ -1258,6 +1274,7 @@ class ExtensiveTesting:
 		data = json.loads(json_str)
 		start_date = data.pop("startDate", None)
 		if "useDatabase" in data: data.setdefault("useStoredPicks", data.pop("useDatabase"))	#renamed 11/18/26; jobs queued by older code
+		for k in ("longHistory", "shortHistory"): data.pop(k, None)	#12/4/26: unused params removed; jobs queued by older code still carry them
 		known = {f.name for f in fields(TradeModelParams) if f.init}
 		unknown = [k for k in data if k not in known]
 		if unknown:
@@ -1291,9 +1308,11 @@ class ExtensiveTesting:
 		rows = self.db.ExecSQL(sql, {"myversion": self.version_number(self.codeVersion)})
 		return int(rows[0][0]) if rows else 0
 
-	def claim_from_queue(self) -> tuple[int, TradeModelParams | None]:
+	def claim_from_queue(self, maxYears: float = None) -> tuple[int, TradeModelParams | None]:
 		#Skips jobs needing newer code than this worker's (MinVersion), so a worker that wasn't restarted can't run them wrongly
+		#maxYears (12/4/26, 'python AlphaTrader.py short [years]'): claim only jobs of at most that many years, so short tests aren't stuck behind long runs
 		version_ok = f"(MinVersion IS NULL OR {self.MIN_VERSION_SQL} <= :myversion)"
+		if maxYears: version_ok += f" AND TRY_CAST(JSON_VALUE(ParamsJson, '$.durationInYears') AS float) <= {float(maxYears)}"
 		claim_sql = f"WITH NextJob AS (SELECT TOP (1) Processing, WorkerName, StartedProcessingAt, QueueID, ParamsJson FROM {self.QUEUE_TABLE} WITH (UPDLOCK, ROWLOCK, READPAST) WHERE Processing = 0 AND {version_ok} ORDER BY QueueID ASC) UPDATE NextJob SET Processing = 1, StartedProcessingAt = GETDATE(), WorkerName = :worker OUTPUT INSERTED.QueueID, INSERTED.ParamsJson;"
 		rows = self.db.ExecSQL(claim_sql, {"worker": self.worker_name, "myversion": self.version_number(self.codeVersion)})
 		if not rows: return 0, None

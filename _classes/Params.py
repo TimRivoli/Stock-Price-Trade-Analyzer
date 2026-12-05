@@ -40,8 +40,6 @@ class TradeModelParams(SQLFriendlyMixin):
 	durationInYears: int = 27
 	portfolioSize: int = 100000
 	reEvaluationInterval: int = 5
-	longHistory: int = 365
-	shortHistory: int = 90
 	
 	# Filters & Constraints
 	stockCount: int = 9
@@ -63,8 +61,30 @@ class TradeModelParams(SQLFriendlyMixin):
 	volTargetOff: str = ''			#Selection 6.11, with volTarget: comma list of market state labels (Selection.VOL_TARGET_OFF_LABELS: blowoff / geometry) in which volTarget is not applied, read each day from the stored MarketStates (marketStateVersion) of the prior day; a change re-picks. '' = always applied. Model name _VT<pct>X(<labels>)
 	profitScreen: float = 0.0		#Selection 6.9, blended/adaptive: each month drop this share of the universe's non-financial stocks with the lowest gross profit / assets (EDGAR, figures filed before the month; Novy-Marx 2013). Financials and stocks without figures stay. 0 = off. Model name _GP<pct>
 	strictData: str = ''	#Selection 6.10, blended/adaptive: strict testing. Comma list of data the universe must have, with or without the filter that uses it (Selection.STRICT_DATA_CODES; 'gp' = gross profit / assets). '' = production: each filter's own missing-data rule. Model name _SD(<codes>)
+	clusterCap: float = 0.0			#Selection 6.31: > 0 = no group of picks with average 63-day return correlation >= clusterCorr may hold more than this share; excess to cash. Model name _CC<pct>[R<corr*10>]
+	clusterCorr: float = 0.6
+	momentumSort: str = ''			#Selection 6.30: '' = filters rank as defined; 'PC_9Month' / 'PC_6Month' replace PC_1Year as the ranking column (filters 0-3). Model name _SM9 / _SM6
+	regulatoryFees: bool = False	#Selection 6.30: sells pay the SEC Section 31 fee and FINRA TAF (the user's broker's actual costs; commissions are $0). Model name _RF
+	tradeCostPct: float = 0.0		#Selection 6.30: cost of every fill as a fraction of its value, charged as slippage (buy above, sell below the price). Model name _TC<bps>
+	meltupSpread: bool = False		#Selection 6.29, AdaptiveConvex only: QUIET_MELTUP days get the MANIA_RUNNING stock floor and weight cap (filters unchanged). Model name _MU
+	maniaGapPct: float = 0.0		#Selection 6.28, AdaptiveConvex only: a NONE-labelled day with dispersion percentile >= this and downside vol above the quiet melt-up line (the gap between the mania and melt-up rules: all of 2025-26) gets the MANIA_RUNNING stock floor and weight cap; 0 = off. Model name _MG<pct>
 	postManiaDays: int = 0			#Selection 5.9, AdaptiveConvex only: trading days after the last mania day treated as POST_MANIA (stock floor); 0 = the state's own (126). Model name _PMD<n>
 	adaptiveStockCount: int = 0		#Selection 5.6, AdaptiveConvex only: fixed stock count instead of the conviction count; 0 = off. Model name _S<n>
+	blendMaxPicks: int = 0			#Selection 6.20, PM_Blended (computed picks) only: names kept from the rolling pick window, highest votes first; 0 = 15 (the original). Model name _N<n>
+	postBearIndexDays: int = 0		#Selection 6.21, blended/adaptive: after a bear market (the .INX 200-day switch risk-off for postBearMinRiskOff+ trading days) hold .INX in place of the picks for this many trading days after the switch turns back on. 0 = off. Model name _IX<n>
+	postBearMinRiskOff: int = 100	#6.21: consecutive risk-off trading days that make a bear market (1980-2026: the bears ran 120-366 days, the 2020 and 2025 dips 60 and 45). Model name _IX<n>M<m> when not 100
+	postBearIndexFrom: str = 'reentry'	#6.21: 'reentry' = the index from the day the switch turns back on; 'bear' = already from the day the risk-off run reaches postBearMinRiskOff (the invested share holds the index through the bottom). Model name _IX<n>B
+	weightCap: float = 0.0			#Selection 6.20, blended (computed picks)/adaptive: each stock's weight capped at weightCap x equal weight (1 / number of stocks), the excess spread over the others by their votes; 1 = equal weight. 0 = vote weights. Model name _WC<x>
+	diversifierShare: float = 0.0	#Selection 6.24 (6.23: correlation threshold), blended (computed picks)/adaptive: share of the stock portfolio given to a diversifier sleeve. Each trading day the alternative picks are the diversifierDaily stocks with the highest PC_1Year (> 0) among the diversifierPoolPct of the universe least correlated (daily returns over diversifierLookback days) with the current picks' weighted basket; the sleeve is the diversifierCount names with the most alternative-pick votes over a diversifierWindow-day window, weighted by votes. The leaders are scaled down to make room; risk-off cash applies on top. 0 = off. Model name _DV<pct>
+	diversifierCount: int = 5		#6.24, with diversifierShare: names kept from the alternative-pick window. Model name _DV<pct>K<n> when not 5
+	diversifierDaily: int = 5		#6.24, with diversifierShare: alternative picks per day (highest PC_1Year in the low-correlation pool). Model name D<n> when not 5
+	diversifierPoolPct: float = 0.10	#6.24, with diversifierShare: share of the universe (least correlated with the picks) the alternative picks come from. Model name P<pct> when not 10
+	diversifierWindow: int = 28		#6.24, with diversifierShare: trading days of alternative picks whose votes are summed (like the Blended pick window). Model name W<n> when not 28
+	diversifierLookback: int = 63	#6.23, with diversifierShare: trading days of daily returns the correlations are measured over. Model name L<n> when not 63
+	diversifierStateShares: str = ''	#6.24, with diversifierShare: sleeve share by market state, e.g. 'MANIA_BREAKING:0.5,POST_MANIA:0.4' - blowoff/geometry (6.25: also leadership STABLE/TRANSITIONAL/ROTATING) labels of the prior day's stored MarketStates (marketStateVersion); several matching = the largest; others use diversifierShare. Model name X(<LABEL><pct>.<...>)
+	diversifierPoolLow: float = 0.0	#6.27, with diversifierShare: lower edge of the correlation band - the alternatives come from the stocks ranked between diversifierPoolLow and diversifierPoolPct of the universe by correlation with the picks (least correlated first), skipping the hedges at the bottom. Model name P<low>-<pct> when > 0
+	diversifierMomentum: str = 'PC_1Year'	#6.27, with diversifierShare: the column the alternatives are ranked by (DIVERSIFIER_MOMENTUM). Model name M<months> when not PC_1Year
+	diversifierDispersionPct: float = 0.0	#6.26, with diversifierShare: the sleeve applies only when the prior day's stored MarketStates dispersion (marketStateVersion) is at or above this percentile of all stored days up to then (expanding, min 250 days); 0 = always. Narrow, stretched leadership is when the sleeve helped (experiments/diversifier/long_state_overlay.py). Model name Q<pct>
 	marketStateVersion: float = 4.8	#Selection 5.6, AdaptiveConvex only: MarketStates version read (4.7 = two-phase build, _MS47; 6.1: 4.8 = on the point-in-time lists, _MS48, the default from 6.2). filterOption 97 jobs build its raw rows
 	dmaWeight: bool = False			#Selection 5.5, blended/adaptive: the vote blend's 200DMA weighting really applied (it never was). Model name _DMA
 	blendFilters: str = ''			#Selection 5.3, PM_Blended only: custom blend "10:3,9v:3,4:2,6:1" (Selection.ParseBlend); '' = DEFAULT_BLEND
@@ -103,7 +123,7 @@ class TradeModelParams(SQLFriendlyMixin):
 	batchName: str = ''
 	processing_minutes: int = 0	
 	export_fields = [
-		'modelName', 'startDate', 'endDate', 'durationInYears', 'stockCount', 'reEvaluationInterval', 'SP500Only', 	'longHistory', 'shortHistory', 'minPercentGain', 'startValue', 'endValue',
+		'modelName', 'startDate', 'endDate', 'durationInYears', 'stockCount', 'reEvaluationInterval', 'SP500Only', 'minPercentGain', 'startValue', 'endValue',
 		'pickHistoryWindow', 'shopBuyPercent', 'shopSellPercent', 'trimProfitsPercent', 'allocateByPointValue', 'filterOption', 'useStoredPicks','filterByFundamentals', 'rateLimitTransactions','marketCapMin', 'marketCapMax', 'processing_minutes', 'batchName', 'selectionVersion'
 	]		
 	_NAME_BASE_FILTER_SET = 1		#model names mark settings that differ from the original runs (_FS2, _MS47), not from the defaults
@@ -139,8 +159,16 @@ class TradeModelParams(SQLFriendlyMixin):
 		if self.filterOption == 98 and self.adaptiveFilterSet != self._NAME_BASE_FILTER_SET and not "_FS" in mn: mn += f"_FS{self.adaptiveFilterSet}"
 		if self.dmaWeight and not "_DMA" in mn: mn += "_DMA"
 		if self.filterOption == 98 and self.adaptiveStockCount > 0 and not "_S" + str(self.adaptiveStockCount) in mn: mn += f"_S{self.adaptiveStockCount}"
+		if self.filterOption == 99 and self.blendMaxPicks > 0 and not re.search(r"_N\d", mn): mn += f"_N{self.blendMaxPicks}"
+		if self.postBearIndexDays > 0 and not "_IX" in mn: mn += f"_IX{self.postBearIndexDays}" + (f"M{self.postBearMinRiskOff}" if self.postBearMinRiskOff != 100 else "") + ("B" if self.postBearIndexFrom == 'bear' else "")
+		if self.weightCap > 0 and not "_WC" in mn: mn += f"_WC{self.weightCap:g}"
+		if self.diversifierShare > 0 and not "_DV" in mn: mn += f"_DV{int(round(self.diversifierShare * 100))}" + (f"K{self.diversifierCount}" if self.diversifierCount != 5 else "") + (f"D{self.diversifierDaily}" if self.diversifierDaily != 5 else "") + (f"P{int(round(self.diversifierPoolLow * 100))}-{int(round(self.diversifierPoolPct * 100))}" if self.diversifierPoolLow > 0 else f"P{int(round(self.diversifierPoolPct * 100))}" if abs(self.diversifierPoolPct - 0.10) > 1e-9 else "") + (f"M{DIVERSIFIER_MOMENTUM[self.diversifierMomentum]}" if self.diversifierMomentum != "PC_1Year" else "") + (f"W{self.diversifierWindow}" if self.diversifierWindow != 28 else "") + (f"L{self.diversifierLookback}" if self.diversifierLookback != 63 else "") + (f"Q{int(round(self.diversifierDispersionPct * 100))}" if self.diversifierDispersionPct > 0 else "") + (f"X({'.'.join(sorted(k + str(int(round(v * 100))) for k, v in DiversifierStateShares(self.diversifierStateShares).items()))})" if self.diversifierStateShares else "")
 		if self.filterOption == 98 and self.marketStateVersion != self._NAME_BASE_STATE_VERSION and not "_MS" in mn: mn += "_MS" + str(self.marketStateVersion).replace(".", "")
 		if self.filterOption == 98 and self.postManiaDays > 0 and not "_PMD" in mn: mn += f"_PMD{self.postManiaDays}"
+		if self.filterOption == 98 and self.maniaGapPct > 0 and not "_MG" in mn: mn += f"_MG{int(round(self.maniaGapPct * 100))}"
+		if self.filterOption == 98 and self.meltupSpread and not "_MU" in mn: mn += "_MU"
+		if self.clusterCap > 0 and not "_CC" in mn: mn += f"_CC{int(round(self.clusterCap * 100))}" + (f"R{int(round(self.clusterCorr * 10))}" if abs(self.clusterCorr - 0.6) > 1e-9 else "")
+		if self.momentumSort and not "_SM" in mn: mn += "_SM" + {"PC_9Month": "9", "PC_6Month": "6", "PC_3Month": "3"}[self.momentumSort]
 		if self.riskOffExposure < 1.0 and not "_RO" in mn: mn += f"_RO{int(round(self.riskOffExposure * 100))}" + ("L" if self.riskOffSignal == 'leaders' else "") + (f"S{self.riskOffSmooth}" if self.riskOffSmooth > 0 else "")
 		if self.profitScreen > 0 and not re.search(r"_GP\d", mn): mn += f"_GP{int(round(self.profitScreen * 100))}"
 		if self.strictData and not "_SD(" in mn: mn += f"_SD({'.'.join(sorted(c.strip().lower() for c in self.strictData.split(',') if c.strip()))})"
@@ -150,6 +178,8 @@ class TradeModelParams(SQLFriendlyMixin):
 		if self.rateLimitTransactions and not "_RL" in mn:  mn += "_RL" + (f"{int(round(self.rateLimitPct * 100))}" if abs(self.rateLimitPct - 0.20) > 1e-9 else "")
 		if self.swingFraction > 0 and not "_SW" in mn: mn += f"_SW{int(round(self.swingFraction * 100))}" + (f"D{self.swingDays}" if self.swingDays != 5 else "") + (f"K{self.swingSigma:g}" if abs(self.swingSigma - 1.0) > 1e-9 else "") + (f"Z{self.swingTriggerZ:g}" if abs(self.swingTriggerZ - 1.5) > 1e-9 else "") + (f"J{self.swingTriggerSpike:g}" if abs(self.swingTriggerSpike - 1.5) > 1e-9 else "") + ("R" if self.swingRiskOffOnly else "")
 		if self.pullFraction > 0 and not "_PB" in mn: mn += f"_PB{int(round(self.pullFraction * 100))}" + (f"D{self.pullDays}" if self.pullDays != 10 else "") + (f"K{self.pullSigma:g}" if abs(self.pullSigma - 0.5) > 1e-9 else "") + (f"Z{self.pullTriggerZ:g}" if abs(self.pullTriggerZ - 2.0) > 1e-9 else "") + (f"J{self.pullTriggerDrop:g}" if abs(self.pullTriggerDrop - 2.0) > 1e-9 else "") + ("" if self.pullSkipRiskOff else "A") + (f"E{self.pullEntrySigma:g}" if self.pullEntrySigma > 0 else "") + ("S" if self.pullFundStretched else "")
+		if self.regulatoryFees and not "_RF" in mn: mn += "_RF"
+		if self.tradeCostPct > 0 and not "_TC" in mn: mn += f"_TC{int(round(self.tradeCostPct * 10000))}"
 		if self.trimProfitsPercent > 0 and not "_TP" in mn:  mn += f"_TP{self.trimProfitsPercent}"
 		if self.shopBuyPercent > 0 and not "_SB" in mn:  mn += f"_SB{self.shopBuyPercent}"
 		if self.shopSellPercent > 0 and not "_SS" in mn:  mn += f"_SS{self.shopSellPercent}"
@@ -159,29 +189,28 @@ class TradeModelParams(SQLFriendlyMixin):
 	def Production(cls, model: str) -> 'TradeModelParams':
 		"""The live settings: what PicksAdaptiveDaily / PicksBlendedDaily are built with (StockPicker.UpdateStoredPicks)
 		and ModelPastFewYears runs. adaptive = FS2 on 4.8 states, conviction stock count, 50% invested while .INX is below
-		its 200-day average (best Sharpe, 11/18/26 tests), smoothed over 10 trading days (6.14, riskOffSmooth 10: 11/21/26
-		tests - level with the instant switch 1980-2024 and 1995-2021, +6 CAGR 2022-26, cash share moves in 5% steps); blended = DEFAULT_BLEND (1.3.9.9.6), 28-day window. Both on the
-		point-in-time lists (6.2)."""
+		its 200-day average, smoothed over 10 trading days (6.14, riskOffSmooth: cash share moves in 5% steps); blended = DEFAULT_BLEND
+		(1.3.9.9.6), 28-day window. Both on the point-in-time lists (6.2).
+		12/2/26: both fully to cash while risk-off (riskOffExposure 0.0, smoothed 10 days; 6.21 tests: S10 beat S5 and S20 for both;
+		adaptive RO0S10 vs RO50S10 1980-2024 24.0/-45% vs 24.3/-53%, 2000-25 17.1/-41% vs 16.0/-51%; blended RO0S10 vs none
+		1980-2024 22.1/-50% vs 21.6/-76%, 2000-25 14.0/-51% vs 9.9/-76%). Blended's cash is applied to the live picks after the
+		28-day window and top 15 (Selection.UpdateLivePicks); PicksBlendedDaily stays un-windowed and cash-free.
+		A change here must also reach the live refresh: PriceDatabaseUpdate.RefreshPricesWorkingSet -> UpdateStoredPicks ->
+		sp_UpdateBlendedPicks -> PicksBlended / PicksAdaptive (rpt_TickersWorkingSet). Check each new setting is applied there."""
 		p = cls()
 		if model == 'adaptive':
-			p.filterOption, p.riskOffExposure, p.riskOffSmooth = 98, 0.5, 10
+			p.filterOption, p.riskOffExposure, p.riskOffSmooth = 98, 0.0, 10	#12/2/26: 0.5 -> 0.0
 		elif model == 'blended':
-			p.filterOption = 99
+			p.filterOption, p.riskOffExposure, p.riskOffSmooth = 99, 0.0, 10	#12/2/26: was fully invested
 		else:
 			raise ValueError(f"TradeModelParams.Production: unknown model {model!r} (adaptive / blended)")
+		#12/4/26 (Selection 6.33): diversifier sleeve gated on dispersion (_DV50P40Q90) + correlation-cluster cap (_CC35), both models.
+		#1980-2024 AC 25.2/-43.7/0.96 vs 24.0/-45.2/0.88, PMB 24.5/-47.9/0.92 vs 22.1/-50.4/0.80; sleeve edge survives costs (_RF_TC10).
+		#Adaptive: applied inside GetAdaptiveConvexPicks (PicksAdaptiveDaily). Blended: applied to the live picks after the 28-day
+		#window and top 15 (UpdateLivePicks; sleeve votes in PicksAlternativeDaily); PicksBlendedDaily stays raw.
+		p.diversifierShare, p.diversifierPoolPct, p.diversifierDispersionPct = 0.5, 0.4, 0.9
+		p.clusterCap = 0.35
 		p.useStoredPicks = False
-		return p
-
-	@classmethod
-	def SwingFlags(cls) -> 'TradeModelParams':
-		"""11/22/26: the rules behind the trade flags in PicksAdaptiveDaily / PicksBlendedDaily (Signal, TrimBuyBackPct, PullSellPct;
-		StockPicker.UpdateStoredPicks, BackfillSwingFlags). Not a backtest setting: Production() has no swing trading. The
-		candidates from docs/experiment/swing_tuning_grid.py until the 6.18 tests (878-897) settle them: trim z > 1.5 or a
-		5-day rise > 1.5 sigma, buy back 1.5 vol x sqrt 10 lower; pullback z < -2 or a 5-day fall > 2 sigma, not risk-off,
-		sell 0.5 vol x sqrt 10 higher. Change these and run BackfillSwingFlags(replace=True) to restate the history."""
-		p = cls()
-		p.swingFraction, p.swingDays, p.swingSigma = 0.3, 10, 1.5
-		p.pullFraction = 0.3
 		return p
 
 	def IsCanonicalUniverse(self) -> bool:
@@ -284,8 +313,28 @@ class TradeModelPerformanceMetrics(SQLFriendlyMixin):
 	]
 
 
-#11/22/26: swing signal features and trade flags, shared by the trading engine (TradingModel.SwingTrade) and the stored picks
+#11/22/26: swing signal features for the trading engine (TradingModel.SwingTrade). 12/2/26: the stored-picks trade flags
+#(SwingFlags, SwingFlag, SwingLimitPcts) were removed
 SWING_WINDOW = 40	#channel regression window
+#6.24 TradeModelParams.diversifierStateShares: blowoff and geometry labels of the stored MarketStates (as Selection.VOL_TARGET_OFF_LABELS)
+DIVERSIFIER_STATE_LABELS = {'NONE', 'QUIET_MELTUP', 'MANIA_RUNNING', 'MANIA_BREAKING', 'POST_MANIA', 'LINEAR', 'MIXED', 'CONVEX'}
+DIVERSIFIER_MOMENTUM = {'PC_1Year': 12, 'PC_9Month': 9, 'PC_6Month': 6, 'PC_3Month': 3}	#6.27 diversifierMomentum columns -> months in the model name
+DIVERSIFIER_LEADERSHIP_LABELS = {'STABLE', 'TRANSITIONAL', 'ROTATING'}	#6.25: leadership_state labels (need Selection 6.25 workers)
+DIVERSIFIER_STATE_LABELS |= DIVERSIFIER_LEADERSHIP_LABELS
+def DiversifierStateShares(text: str) -> dict:
+	"""6.24: 'MANIA_BREAKING:0.5,POST_MANIA:0.4' -> {label: share}. An unknown label or a share outside 0-1 raises, so a typo can't
+	run as the plain sleeve."""
+	out = {}
+	for item in (text or '').split(','):
+		if not item.strip(): continue
+		label, _, share = item.partition(':')
+		label = label.strip().upper()
+		if label not in DIVERSIFIER_STATE_LABELS: raise ValueError(f"diversifierStateShares: unknown label {label}; known: {sorted(DIVERSIFIER_STATE_LABELS)}")
+		v = float(share)
+		if not 0 <= v <= 1: raise ValueError(f"diversifierStateShares: share {v} for {label} is not in 0-1")
+		out[label] = v
+	return out
+
 def SwingFeatures(closes) -> Optional[tuple]:
 	"""(20-day daily vol, 40-day channel z, 5-day move in sigma) from the closes BEFORE the signal day (at least
 	SWING_WINDOW + 1, the last one the prior close), or None. z = (log close - 40-day log regression line) / residual sd."""
@@ -304,13 +353,3 @@ def SwingFeatures(closes) -> Optional[tuple]:
 	z = float(resid[-1] / sd) if sd > 0 else 0.0
 	move5 = float((lc[-1] - lc[-6]) / (vol * np.sqrt(5)))
 	return vol, z, move5
-
-def SwingFlag(vol: float, z: float, move5: float, riskOff: bool, p: TradeModelParams) -> Optional[str]:
-	"""'TRIM', 'PULL' or None under p's swing rules (the same tests TradingModel.SwingTrade makes)."""
-	if p.swingFraction > 0 and (riskOff or not p.swingRiskOffOnly) and (z > p.swingTriggerZ or move5 > p.swingTriggerSpike): return 'TRIM'
-	if p.pullFraction > 0 and not (riskOff and p.pullSkipRiskOff) and (z < -p.pullTriggerZ or move5 < -p.pullTriggerDrop): return 'PULL'
-	return None
-
-def SwingLimitPcts(vol: float, p: TradeModelParams) -> tuple:
-	"""(trim buy-back discount, pullback sell premium) as fractions of the fill price, as the engine sets its limits."""
-	return min(0.5, p.swingSigma * vol * np.sqrt(p.swingDays)), p.pullSigma * vol * np.sqrt(p.pullDays)

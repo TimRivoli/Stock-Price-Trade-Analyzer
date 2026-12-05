@@ -1,169 +1,3 @@
-# =============================================================================================
-# SELECTION VERSION (SELECTION_VERSION below). Each backtest stores the version its worker ran in
-# TradeModelComparisons.SelectionVersion (NULL = run before versioning, 11/17/26). Bump it for any change to how
-# picks are made (filters, ranking, vote weights, price stats they read) and add a line here and in _ChangeLog.txt.
-# Options that are off by default and named in the model (e.g. _VA, _DMG) are listed with the version that added them.
-# Data/universe changes are not versioned here; they are logged by time in _BacktestDataChanges.txt.
-#   5.0  11/17/26 baseline: DEFAULT_BLEND (1.3.9.9.6) with the vote weights in _blend_from_multiverse,
-#        base_filter (PC_9Month > 0, LogDrawdown > -0.5, MaxLoss_1Year > -0.6, PathologyScore < 2,
-#        DamageScore < 0.5, PC_1Month3WeekEMA > -0.05 unless loose), LogDrawdown from the 5-year high.
-#        Runs 596-600 (started 11/17 20:35, before the version column existed) are 5.0.
-#   5.1  11/17/26: Volatility_1Year price stat; optional volAdjustedRank (model name _VA): momentum filters rank on
-#        PC_x / max(Volatility_1Year, VOL_RANK_FLOOR) instead of raw PC_x. Off: picks identical to 5.0.
-#   5.2  11/18/26: no selection change - bumped because the trading engine changed (Trading.py sell-lot fix and
-#        rate-limit rollover). Same picks as 5.1, different trades: compare 5.2 runs only with 5.2 runs.
-#   5.3  11/18/26: new options only - existing filters and the default blend pick as in 5.2 (5.2 and 5.3 runs compare):
-#        filter 11 = filter 10's mask ranked deepest pullback first (filter 10 ranks LogDrawdown descending =
-#        shallowest first, despite its comment); per-filter vol-adjusted ranking: filter id + VA_FILTER_OFFSET
-#        (109 = filter 9 ranked like _VA); custom blends via TradeModelParams.blendFilters ("10:3,9v:3,4:2,6:1",
-#        ParseBlend), named PM_Blended_(10-3.9v-3.4-2.6-1).
-#   5.4  11/18/26: new options only (5.2-5.4 runs compare): filters 12 (12-1 momentum / volatility), 13 (low-volatility
-#        trend), 14 (at the 5-year high, lowest volatility first); Adaptive execution filter set 2
-#        (TradeModelParams.adaptiveFilterSet, model name _FS2): MANIA_BREAKING -> filter 10, filter 6 and 9v in
-#        EXPANDING CONVEX / CONTRACTING. Set 1 (default) = the 4.6 lists unchanged.
-#   5.5  11/18/26: new option only (5.2-5.5 runs compare): dmaWeight (TradeModelParams.dmaWeight, model name _DMA) applies
-#        the vote blend's 200-day-average weighting as intended. The rows read 'Distance_200DMA', which Prices.py never
-#        produced (it names it Distance200DMA, fullStats only), so every vote got 0.85. Off: unchanged (0.85 for all).
-#        Prices.py now computes MA200/Distance200DMA without fullStats too (nothing else reads it unless fullStats).
-#   5.6  11/18/26: new options only (5.2-5.6 runs compare):
-#        - Two-phase MarketStates build, state version 4.7 (TradeModelParams.marketStateVersion, model name _MS47).
-#          Phase 1 (BuildMarketStatesRaw, queue job filterOption 97) stores each day's raw measures; chunks of years
-#          run in parallel on different workers. Phase 2 (DeriveMarketStates, run once, serially) fills the
-#          history-dependent fields from the stored rows with DeriveStateFields. The same function derives a missing
-#          day during a 4.7 backtest, so stored and live states follow one rule. Differences from 4.6: the previous
-#          day for the expansion state is always the 5-day mean of the stored rows through yesterday (what the 4.6
-#          daily build used, every day being a pick day; a 4.6 build inside a backtest used it only on pick days and
-#          the raw row otherwise, so its labels depended on reEvaluationInterval); velocity_ewm is stored every day.
-#          4.6 quirks kept: state_confidence is computed with today's label at confidence 0 (always TRANSITION) and
-#          convex_duration 0 (logging only - no decision reads it).
-#        - riskOffExposure (_RO50): when .INX closed more than 2% below its 200-day average (back above +2% to end;
-#          prior day's close), blended/adaptive picks are scaled to this share and the rest is held as cash.
-#          A change in the signal triggers a re-pick that day (IndexRiskSwitch, ApplyRiskOffExposure).
-#        - adaptiveFilterSet 3 (_FS3): set 2, and filter 6 in place of filter 1 in every list set 2 leaves as set 1.
-#        - adaptiveStockCount (_S12): fixed adaptive stock count instead of GetStockCount (conviction + blow-off floors).
-#   5.7  11/18/26: no change to backtests (5.2-5.7 runs compare). Stored picks (PicksBlendedDaily, PicksAdaptiveDaily) come
-#        from one function, UpdateStoredPicks, with the production settings below (PRODUCTION_BLEND, TradeModelParams.Production('adaptive')):
-#        RefreshPricesWorkingSet appends from the last stored date (re-doing the last few days), and the full rebuild runs
-#        as queue jobs in year chunks (filterOption 96 blended, 95 adaptive). Each month's days use that month's universe
-#        (as the state build and backtests do). Adaptive replays the 60 calendar days before the first written date, so
-#        the vote window (at most 34 trading days) is full and a chunk or refresh writes what a continuous build would.
-#        Adaptive days with the index risk-off signal store a cash row (TradeModelParams.Production('adaptive') riskOffExposure).
-#        The refresh also rebuilds the states of the re-done days (late prices); ModelPastFewYears can rebuild 5 years.
-#        4.7 states are only built for .INX trading days (_state_calendar), as phase 1 is: a stock with a price on a
-#        holiday no longer adds a state row (which shifted every later percentile window by one row), and days after
-#        .INX's last price (partial data) get none. 4.6 runs unchanged.
-#        - StockPicker.saveGeneratedStates: a run on a narrower universe (SP500Only, market cap limits, damage filter, no
-#          risk filter) builds a missing day's state in memory only instead of saving it (AlphaTrader sets it).
-#        - stress_index is now a derived field (DeriveStateFields; it reads the prior states). Every 4.7 row built by
-#          5.6 phase 1 stored 0, so all 4.7 runs before 5.7 used stress 0 (conviction score, state_confidence): re-run them.
-#   5.8  11/19/26: live PM_Blended (computed picks, not --db) starts with its rolling window filled from the trading days
-#        before the start date (StockPicker.replayPickWindow), as the stored picks are; before, the window started empty.
-#        Live blended runs compare only with 5.8+; adaptive, PM_filter and stored-picks (_DB) runs are unchanged (5.2-5.8
-#        compare). Defaults moved to TradeModelParams (Production(), the default test settings): no effect on results.
-#   5.9  11/19/26: new options only (results as 5.8; same comparison rules):
-#        - riskOffSignal 'leaders' (_RO50L): the risk switch reads the momentum-leader index (LeaderIndexDaily: each day's
-#          equal-weight return of the 25 highest PC_6Month stocks of that month's canonical universe, chosen on the prior
-#          day's close; BuildLeaderIndex) below its 100-day average (2% band) instead of .INX below its 200-day.
-#        - postManiaDays (_PMD252, adaptive): POST_MANIA lasts this many trading days after the last mania day instead of 126.
-#   6.0  11/19/26: new option only (results as 5.9 unless _PIT): pointInTimeUniverse (_PIT) - sp_GetTickerList @PointInTime
-#        chooses month M's list from month M-1 figures (momentum from month-end prices, the $5 check on the month-end raw
-#        price, liquidity from M-1's complete month). The default list ranks on month M's days 1-6 prices and the whole
-#        month's volume, which a backtest picking on day 1 couldn't have known. _PIT runs aren't the canonical universe
-#        (they don't save states or picks). Adaptive _PIT runs still read the 4.7 states built on the default lists.
-#   6.1  11/19/26: MarketStates 4.8 (_MS48) = the 4.7 two-phase build on the point-in-time lists (BuildMarketStatesRaw
-#        passes @PointInTime for 4.8+). Adaptive _PIT runs read 4.8 (queue enforces _PIT <-> 4.8) and may save/rebuild
-#        4.8 states (TradeModelParams.IsStateUniverse). Other runs unchanged (results as 6.0).
-#   6.2  11/19/26: the point-in-time list is the default and the canonical universe: TradeModelParams.pointInTimeUniverse
-#        True and marketStateVersion 4.8 (defaults and Production), sp_GetTickerList @PointInTime default 1 (Python always
-#        passes it), GetTickerListSQL pointInTime=True. Stored picks (UpdateStoredPicks), the daily refresh and the leader
-#        index use the point-in-time lists; PicksBlendedDaily / PicksAdaptiveDaily / LeaderIndexDaily rebuilt on them.
-#        Names keep _PIT (default runs read ..._FF_HW28_PIT); the old lists need pointInTimeUniverse False (adaptive: with
-#        4.7 states). Jobs always carry pointInTimeUniverse and marketStateVersion. Results as 6.1 for the same settings.
-#   6.3  11/20/26: fundamentals reporting lag (sp_GetTickerList_63.sql). Point-in-time lists take MarketCapitalization and
-#        NetProfitMargin from the row 3 months earlier (@FundamentalsLagMonths), market cap moved to the M-1 month-end
-#        price. Only runs with marketCapMin / marketCapMax change; all other results as 6.2.
-#   6.4  11/20/26: duplicate exclusions point-in-time (sp_GetTickerList_64.sql, LiquidityExclusions.KeptTicker). A
-#        duplicate copy is skipped only in months its kept ticker is priced; bad-data exclusions still every month.
-#        13 of 130 affected lists change (1980-01..04, 1984-11, 1985-01/03/06/07, 1990-04); all others as 6.3.
-#   6.5  11/20/26: no back-filled price stats (Prices.CalculateStats ffill only). The bfill copied each stat's first
-#        value over the days before it existed: in a stock's first year PC_1Year was its return a year later, in all of
-#        1980 (prices start 1980-01-02) for every stock. Now NaN, which fails the masks; filters also skip rows with no
-#        ranking value. 1980: cash until Oct 1980 (filters 6/9/10), 1-year filters from Jan 1981. Changes 1980 windows
-#        and picks of stocks in their first ~2 years of prices (mostly 1980s-90s); live picks unaffected (nothing later
-#        to copy from). Stored picks and 1980-81 MarketStates must be rebuilt.
-#   6.6  11/20/26: adaptive warm-up. With 6.5 the 4.8 states start 1981-02-02 (no state while the state universe has
-#        no 1-year returns); a day before the first stored state now holds cash instead of asserting on universe_size.
-#        Only adaptive runs before 1981-02 are affected (they crashed on 6.5).
-#   6.7  11/20/26: no state is generated before the first stored state, whatever the universe size (the 6.6 check only
-#        applied under UNIVERSE_SIZE_MIN, and the history warm-up passes the current month's universe for earlier days, so a
-#        run starting 1980 built and saved January 1981 states from the February list). UpdateStoredPicks writes a cash row
-#        for those days and clears a rebuilt month even when it writes no rows (1980-02..1981-01 kept the 6.4 picks).
-#        Only adaptive runs before 1981-02 are affected.
-#   6.8  11/21/26: volatility-managed exposure (TradeModelParams.volTarget / volLookback, _VT<pct>, blended/adaptive, off by
-#        default). On each re-pick, VolTargetExposure measures the realized volatility of the fully invested portfolio over the
-#        last volLookback trading days (daily return / prior day's invested share) and holds min(1, target / volatility) of the
-#        picks, rounded to 10%, the rest in cash; applied after the risk switch. Barroso and Santa-Clara (2015), Moreira and
-#        Muir (2017). Runs without it are unchanged.
-#   6.9  11/21/26: profitability screen (TradeModelParams.profitScreen, _GP<pct>, blended/adaptive, off by default). Each
-#        month ProfitabilityScreen drops that share of the month's universe: the non-financial stocks with the lowest gross
-#        profit / assets in EdgarFundamentalsMonthly (filed before the month starts). Financials (SIC 6000-6999) and stocks
-#        without figures (before ~2010, foreign filers) stay. Novy-Marx (2013). Runs without it are unchanged.
-#   6.10 11/21/26: strict data testing (TradeModelParams.strictData, _SD(<codes>), queue --strict-data). The universe
-#        is cut to the stocks that have every listed data set (STRICT_DATA_CODES), with or without the filter that uses
-#        it, so a filter is tested against a baseline on the same stocks; the production missing-data rule of each
-#        filter is chosen from those results. 'gp': non-financials with gross profit / assets (~58% of the 2012+
-#        universe). Unknown codes stop the run (StrictDataCodes). Runs without it are unchanged.
-#   6.11 11/21/26: volatility target off in chosen market states (TradeModelParams.volTargetOff, _VT<pct>X(<labels>),
-#        queue --vol-target-off). Each trading day the stored MarketStates labels of the prior day (StoredStateLabels,
-#        blowoff and geometry labels, canonical universe, Blended and Adaptive alike) decide whether volTarget applies;
-#        a change re-picks that day. Spliced 1980-2024 runs: targeting cost most in POST_MANIA (rebounds, base +100%/yr).
-#        Runs without it are unchanged.
-#   6.18 11/22/26: deterministic backtests - TradingModel.ProcessDay fills each day's orders in sorted ticker order (was a
-#        set's order, which changes with Python's hash seed). Every run's result shifts slightly; compare 6.18 runs with 6.18 runs.
-#   6.19 11/22/26: pullback buy options (trading engine, docs/experiment/swing_tuning_grid2.py): pullEntrySigma (_PB..E<x>) = limit
-#        buy k x vol below the prior close, live 2 days, funded once filled; pullFundStretched (_PB..S) = fund from the highest-z
-#        holdings first. Off: results identical to 6.18.
-#   6.17 11/22/26: swing trading tuned (docs/experiment/swing_tuning_grid.py): trim trigger levels and risk-off-only as
-#        parameters (swingTriggerZ/Spike, swingRiskOffOnly: _SW..Z/J/R); pullback buys (pullFraction/Days/Sigma/TriggerZ/
-#        TriggerDrop/SkipRiskOff, _PB<pct>, queue --pull): after a drop buy more at the open, funded from the other holdings,
-#        sell the extra lot higher. Trading engine only; runs without them are unchanged.
-#   6.16 11/22/26: fix for 6.15 swing runs crashing in AlignPositions when a ticker has several rows in the targets
-#        (TypeError: float() of a Series). No result changes; 6.15 workers must not run _SW jobs.
-#   6.15 11/22/26: trade around the core position (TradeModelParams.swingFraction/swingDays/swingSigma, _SW<pct>, queue --swing):
-#        after a spike in a held stock (40-day channel z > 1.5 or 5-day rise > 1.5 sigma) sell part at the open and buy it
-#        back with a limit 1 sigma x sqrt(days) lower, at market after `days`. Trading engine only; runs without it are unchanged.
-#   6.14 11/22/26: production Adaptive uses the 10-day smoothed risk-off switch (TradeModelParams.Production('adaptive')
-#        riskOffSmooth 10, _RO50S10). UpdateStoredPicks recomputes the smoothed cash share every day (5% steps);
-#        PicksAdaptiveDaily rebuilt. Backtest code unchanged.
-#   6.13 11/21/26: rate-limit size as a parameter (TradeModelParams.rateLimitPct, default 0.20 = the old constant;
-#        _RL<pct> when not 20%, queue --rl-pct). Trading engine only; runs at 20% are unchanged.
-#   6.12 11/21/26: smoothed risk-off switch (TradeModelParams.riskOffSmooth, _RO<pct>S<n>, queue --risk-off-smooth).
-#        The invested share is 1 - (1 - riskOffExposure) x the share of the last n trading days the switch was risk-off
-#        (IndexRiskSwitch.SmoothedExposure, rounded to 5%), applied at each re-pick; no re-pick on a flip. One-day signals
-#        barely move the picks; a lasting one reaches the full cash share after n days. Runs without it are unchanged.
-# =============================================================================================
-# CHANGE LOG (market state / adaptive convex picks). Each change has an on/off flag below so it
-# can be backed out individually for comparison runs.
-#   4.6-A  Warmup preloads stored states (STATE_HISTORY_ROWS), resumes convex_duration/velocity.
-#   4.6-B  Trading-day calendar from loaded prices (no holidays); holiday toDate -> prior day.
-#   4.6-C  History trim and percentiles both row-based (STATE_HISTORY_ROWS).
-#   4.6-D  toDate processed exactly once in hydration (no self-comparison).
-#   4.6-E  One stored row per date per state_version: save/update/lookup keyed on asOfDate +
-#          state_version only; universe_size is stored for context, never used as a key.
-#   4.6-F  disp_pct / dvol_z (dispersion percentile, downside-vol z) stored per state.
-#   4.6-G  Mania split: MANIA_RUNNING / MANIA_BREAKING / POST_MANIA via disp_off_high and
-#          days_since_mania (flag USE_MANIA_SPLIT).
-#   4.6-H  Stock-count minimums by blow-off state (flag USE_BLOWOFF_STOCK_FLOORS).
-#   4.6-I  Single-name weight cap in mania states (flag USE_MANIA_WEIGHT_CAP).
-#   4.6-J  Shorter vote window when a mania breaks (flag USE_BREAKING_SHORT_WINDOW).
-#   4.6-K  Defensive filter blend when a mania breaks (flag USE_BREAKING_FILTERS).
-#   4.6-L  QUIET_MELTUP is logged only; its filter switch/floor are off (flag USE_MELTUP_RESPONSE).
-#   4.6-M  velocity_ewm (computed after smoothing) is written back to SQL and history.
-#   4.6-O  AlignToList removes tickers through RemoveTicker (optional index hint) so _tickerList stays in
-#          sync and dropped tickers can be re-added (universe decay fix).
-#   4.6-P  The state build asserts if the universe (current run or stored row) is under UNIVERSE_SIZE_MIN.
-#   Optional, off: ROBUST_DISPERSION (IQR of log returns; re-tune before enabling).
-# =============================================================================================
 import numpy as np, pandas as pd, time
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -174,7 +8,7 @@ from typing import Optional, Dict
 from tqdm import tqdm
 from _classes.Utility import *
 from _classes.Prices import PriceSnapshot, PricingData
-from _classes.Params import TradeModelParams, SwingFeatures, SwingFlag, SwingLimitPcts	#11/21/26: no longer imports the trading engine
+from _classes.Params import TradeModelParams, DiversifierStateShares, DIVERSIFIER_MOMENTUM
 from _classes.DataIO import PTADatabase
 from _classes.TickerLists import TickerLists
 
@@ -182,18 +16,18 @@ ADAPTIVE_WARMUP_DAYS = 60 		# small, deterministic warmup for the convex engine
 CASH_RESULT = pd.DataFrame(columns=['TargetHoldings', 'Point_Value'])
 CASH_RESULT.loc[CONSTANTS.CASH_TICKER] = {'TargetHoldings': 1.0, 'Point_Value': 0}
 CASH_RESULT.index.name = 'Ticker'
-
 MODE_CONVEX_FULL   = "CONVEX_FULL"
 MODE_CONVEX_STABLE = "CONVEX_STABLE"
 MODE_CONVEX_LATE   = "CONVEX_LATE"
 MODE_BLENDED       = "BLENDED"
 MODE_DEFENSIVE     = "DEFENSIVE"
 MODE_TRANSITION = "TRANSITION"
-SELECTION_VERSION = "6.19"	# see the version list at the top; stored with every backtest result
+SELECTION_VERSION = "6.34"		# see the version list in the change log; stored with every backtest result
 VOL_RANK_FLOOR = 0.10			# volAdjustedRank: volatility below this counts as this (stops near-flat series ranking first)
 MARKET_STATE_VERSION_2PHASE = 4.7	# 5.6: two-phase build (BuildMarketStatesRaw + DeriveMarketStates); runs read it with marketStateVersion 4.7
 MARKET_STATE_VERSION_PIT = TradeModelParams.PIT_STATE_VERSION	# 6.1: 4.8 = two-phase build on the point-in-time lists
 MARKET_STATE_VERSION = 4.6		# 4.6: warmup from stored states, trading-day calendar, row-based history window, blow-off detection
+CLUSTER_LOOKBACK = 63			# 6.31 _CC: trading days of daily returns for the pick correlations
 STATE_HISTORY_ROWS = 2520		# ~10 trading years; used for the warmup preload, history trim and all percentiles
 STATE_HISTORY_MIN_ROWS = 250	# below this, disp_pct/dvol_z stay neutral (early 1980s)
 UNIVERSE_SIZE_WARN = 200		# universe below this is a data flag (missing prices), not a regime signal
@@ -203,7 +37,7 @@ BLOWOFF_MELTUP_PCT = 0.90		# QUIET_MELTUP: dispersion percentile >= this ...
 BLOWOFF_MELTUP_DVOL_Z = -0.5	# ... and downside-vol z-score <= this
 BLOWOFF_MANIA_PCT = 0.85		# VOLATILE_MANIA: dispersion percentile >= this ...
 BLOWOFF_MANIA_DVOL_Z = 1.5		# ... and downside-vol z-score >= this
-BLOWOFF_MANIA_MIN_STOCKS = 11		# MANIA_RUNNING (and plain mania when the split is off)
+BLOWOFF_MANIA_MIN_STOCKS = 11	# MANIA_RUNNING (and plain mania when the split is off)
 BLOWOFF_MELTUP_MIN_STOCKS = 13
 BLOWOFF_MELTUP_FILTERS = [1,3,3,9,8,8]	# used only if USE_MELTUP_RESPONSE
 # --- 4.6-G..L switches and settings (round numbers on purpose: few episodes, avoid fitting 2000)
@@ -259,6 +93,49 @@ def BlendName(filterOptions: list) -> str:
 	#[(10,3),(109,3),(4,2)] -> "10-3.9v-3.4-2"
 	return ".".join(f"{f - VA_FILTER_OFFSET}v-{n}" if f >= VA_FILTER_OFFSET else f"{f}-{n}" for f, n in filterOptions)
 
+#6.34: leader crowding (comomentum-style), stored with each market state; same definition as experiments/crowding/build_market_crowding.py
+CROWDING_LOOKBACK, CROWDING_MOMENTUM_DAYS, CROWDING_MIN_RETURNS, CROWDING_PCT_MIN = 63, 252, 200, 250
+CROWDING_COLUMNS = ["top25_corr", "top50_corr", "top25_resid_corr", "top50_resid_corr", "universe_corr", "top25_excess"]
+
+def _avg_pair_corr(x: np.ndarray) -> float:
+	"""Average off-diagonal pairwise correlation of the columns of x (rows = days; pairs need 40+ shared days)."""
+	c = pd.DataFrame(x).corr(min_periods=40).to_numpy()
+	v = c[np.triu_indices_from(c, 1)]; v = v[~np.isnan(v)]
+	return float(v.mean()) if len(v) else np.nan
+
+def _market_residuals(win: pd.DataFrame, m: np.ndarray) -> np.ndarray:
+	"""Each column minus its OLS fit on the market return over the window."""
+	out = np.full(win.shape, np.nan)
+	for k, col in enumerate(win.columns):
+		y = win[col].to_numpy(dtype=float); ok = ~np.isnan(y) & ~np.isnan(m)
+		if ok.sum() < 40: continue
+		b, a = np.polyfit(m[ok], y[ok], 1); out[ok, k] = y[ok] - (a + b * m[ok])
+	return out
+
+def CrowdingMeasures(close: pd.DataFrame, universe: list, forDate, indexClose: pd.Series) -> dict:
+	"""6.34: how crowded the momentum leaders are on forDate (known after its close). close: date x ticker closes; indexClose:
+	the .INX close, whose dates are the calendar. Leaders = the top 25 / 50 universe stocks by 12-month return (close forDate /
+	close 252 trading days earlier, 200+ daily returns in that year). Average pairwise correlation of daily returns over the last
+	63 trading days: raw, with each stock's .INX fit removed (resid), and for the whole universe. {} when there are fewer than
+	50 eligible stocks."""
+	cal = indexClose.index[indexClose.index <= ToTimestamp(forDate)]
+	if len(cal) < CROWDING_MOMENTUM_DAYS + 1: return {}
+	days = cal[-(CROWDING_MOMENTUM_DAYS + 1):]
+	cols = [t for t in universe if t in close.columns]
+	c = close.reindex(index=days, columns=cols).astype(float)
+	r = (c / c.shift(1) - 1).iloc[1:].clip(-0.5, 1.0)
+	m12 = c.iloc[-1] / c.iloc[0] - 1
+	elig = m12[(r.notna().sum() >= CROWDING_MIN_RETURNS) & m12.notna()]
+	if len(elig) < 50: return {}
+	top = list(elig.sort_values(ascending=False).index)
+	win = r.iloc[-CROWDING_LOOKBACK:]
+	mret = (indexClose / indexClose.shift(1) - 1).reindex(win.index).to_numpy(dtype=float)
+	res50 = _market_residuals(win[top[:50]], mret)
+	out = {"top25_corr": _avg_pair_corr(win[top[:25]].to_numpy()), "top50_corr": _avg_pair_corr(win[top[:50]].to_numpy()),
+		"top25_resid_corr": _avg_pair_corr(res50[:, :25]), "top50_resid_corr": _avg_pair_corr(res50), "universe_corr": _avg_pair_corr(win.to_numpy())}
+	out["top25_excess"] = out["top25_corr"] - out["universe_corr"]
+	return {k: (None if v is None or not np.isfinite(v) else float(v)) for k, v in out.items()}
+
 @dataclass
 class AdaptiveConvexMarketState:
 	as_of_date: pd.Timestamp
@@ -282,10 +159,28 @@ class AdaptiveConvexMarketState:
 	dvol_z: float = 0.0            # z-score of downside_volatility within the same history
 	disp_off_high: float = 1.0     # dispersion / max dispersion over the last DISP_HIGH_LOOKBACK_ROWS states (incl. today)
 	days_since_mania: int = NO_MANIA_DAYS  # trading days since the last prior mania state (0 = yesterday)
+	top25_corr: Optional[float] = None			# 6.34 crowding (CrowdingMeasures); None = not measured
+	top50_corr: Optional[float] = None
+	top25_resid_corr: Optional[float] = None
+	top50_resid_corr: Optional[float] = None
+	universe_corr: Optional[float] = None
+	top25_excess: Optional[float] = None
+	top25_resid_pct: Optional[float] = None		# share of the prior STATE_HISTORY_ROWS states with a lower top25_resid_corr (DeriveStateFields)
 
 	@property
 	def is_mania(self) -> bool:
 		return self.disp_pct >= BLOWOFF_MANIA_PCT and self.dvol_z >= BLOWOFF_MANIA_DVOL_Z
+
+	@property
+	def spread_state(self) -> str:
+		"""6.28: the blowoff label the stock floor and weight cap use - blowoff_state, except a NONE day in the mania gap
+		(disp_pct >= mania_gap_pct, dvol_z above the quiet melt-up line) counts as MANIA_RUNNING when mania_gap_pct is set,
+		and (6.29) a QUIET_MELTUP day does when meltup_spread is set."""
+		b = self.blowoff_state
+		gp = getattr(self, "mania_gap_pct", 0.0) or 0.0
+		if gp > 0 and b == "NONE" and self.disp_pct >= gp and self.dvol_z > BLOWOFF_MELTUP_DVOL_Z: return "MANIA_RUNNING"
+		if b == "QUIET_MELTUP" and getattr(self, "meltup_spread", False): return "MANIA_RUNNING"	#6.29 _MU
+		return b
 
 	@property
 	def blowoff_state(self) -> str:
@@ -432,7 +327,7 @@ class AdaptiveConvexMarketState:
 	def GetMaxWeight(self):
 		"""Single-name cap on target weight (4.6-I). None = no cap."""
 		if not USE_MANIA_WEIGHT_CAP: return None
-		b = self.blowoff_state
+		b = self.spread_state	#6.28 (= blowoff_state unless mania_gap_pct)
 		if b in ("MANIA_RUNNING", "VOLATILE_MANIA"): return MANIA_RUNNING_MAX_WEIGHT
 		if b == "MANIA_BREAKING": return MANIA_BREAKING_MAX_WEIGHT
 		return None
@@ -469,7 +364,7 @@ class AdaptiveConvexMarketState:
 		# Blow-off floors: conviction_score rises with dispersion, which concentrates into 7 stocks exactly
 		# when forward crash risk is highest. Spread the risk instead of exiting.
 		if USE_BLOWOFF_STOCK_FLOORS:   # 4.6-H
-			b = self.blowoff_state
+			b = self.spread_state	#6.28 (= blowoff_state unless mania_gap_pct)
 			if b in ("MANIA_RUNNING", "VOLATILE_MANIA"): count = max(count, BLOWOFF_MANIA_MIN_STOCKS)
 			elif b == "MANIA_BREAKING": count = max(count, MANIA_BREAKING_MIN_STOCKS)
 			elif b == "POST_MANIA": count = max(count, POST_MANIA_MIN_STOCKS)
@@ -497,6 +392,11 @@ class AdaptiveConvexMarketState:
 		  F8  CAGR 54%  DD -62%  4 neg yrs  — quality gate (EMA > 3mo)
 		  F4  CAGR 44%  DD -66%  6 neg yrs  — acceleration (short signal life)
 		"""
+		if filterSet in (4, 5):	#6.32 _FS4/_FS5: set 2 with the path lists re-scored on the 6.21 standalone runs
+			lst = self._execution_filters_set4(full=filterSet == 4)
+			if lst is not None: return lst
+			lst = self._execution_filters_set2()
+			return lst if lst is not None else self.GetExecutionFilters(filterSet=1)
 		if filterSet == 3:	#5.6: set 2, with filter 6 in place of filter 1 in the lists set 2 leaves as set 1
 			lst = self._execution_filters_set2()
 			if lst is None: lst = self.GetExecutionFilters(filterSet=1)
@@ -552,6 +452,18 @@ class AdaptiveConvexMarketState:
 			return [3,3,9,9,8]
 		return [1,3,3,9,8]                # fallback
 
+	def _execution_filters_set4(self, full: bool):
+		"""6.32 sets 4 (full) and 5 (the two strongest changes only); None = use set 2 / set 1. See the 6.32 version note."""
+		b, e, g, l = self.blowoff_state, self.expansion_state, self.geometry_state, self.leadership_state
+		if b == "MANIA_BREAKING": return [10, 10, 11] if full else None
+		if e == "EXPANDING" and g == "CONVEX":
+			if l == "STABLE": return [9, 9, 9 + VA_FILTER_OFFSET, 6, 6, 10] if full else None
+			return [10, 10, 10, 11]
+		if e == "CONTRACTING": return [9, 9, 6, 6, 4, 10] if full else None
+		if e == "STABLE" and g == "CONVEX" and l == "STABLE": return [9, 9, 8, 8, 10, 10]
+		if full and e == "STABLE" and g == "LINEAR" and l == "STABLE": return [1, 9, 9, 4, 4, 8]
+		return None
+
 	def _execution_filters_set2(self):
 		"""5.4 filter set 2, from single-filter runs 1995-2021 by execution path (state at the prior close), checked
 		in both 1995-2008 and 2009-2021. Annualized returns 95-08 / 09-21:
@@ -583,7 +495,7 @@ class AdaptiveConvexMarketState:
 		sql_delete = f"DELETE FROM {CONSTANTS.ADAPTIVE_CONVEX_STATE_TABLE} WHERE asOfDate = :as_of_date AND state_version = :state_version"   # one row per date per version; universe_size is context only
 		delete_params = {"as_of_date": self.as_of_date, "state_version": float(self.state_version)}
 		db.ExecSQL(sql_delete, delete_params)
-		sql_insert = f"INSERT INTO {CONSTANTS.ADAPTIVE_CONVEX_STATE_TABLE} (asOfDate, convex_duration, dispersion, momentum_autocorr, downside_volatility, stress_index, corr_6m_1m, corr_1y_1m, leadership_tilt, disp_p40, disp_p75, expansion_velocity, velocity_ewm, geometry_state, expansion_state, leadership_state, regime_tension_flag, leadership_break_flag, persistence_break_flag, state_confidence, universe_size, state_version, disp_pct, dvol_z, blowoff_state, disp_off_high, days_since_mania ) VALUES (:as_of_date, :convex_duration, :dispersion, :momentum_autocorr, :downside_volatility, :stress_index, :corr_6m_1m, :corr_1y_1m, :leadership_tilt, :disp_p40, :disp_p75, :expansion_velocity, :velocity_ewm, :geometry_state, :expansion_state, :leadership_state, :regime_tension_flag, :leadership_break_flag, :persistence_break_flag, :state_confidence, :universe_size, :state_version, :disp_pct, :dvol_z, :blowoff_state, :disp_off_high, :days_since_mania)"
+		sql_insert = f"INSERT INTO {CONSTANTS.ADAPTIVE_CONVEX_STATE_TABLE} (asOfDate, convex_duration, dispersion, momentum_autocorr, downside_volatility, stress_index, corr_6m_1m, corr_1y_1m, leadership_tilt, disp_p40, disp_p75, expansion_velocity, velocity_ewm, geometry_state, expansion_state, leadership_state, regime_tension_flag, leadership_break_flag, persistence_break_flag, state_confidence, universe_size, state_version, disp_pct, dvol_z, blowoff_state, disp_off_high, days_since_mania, top25_corr, top50_corr, top25_resid_corr, top50_resid_corr, universe_corr, top25_excess, top25_resid_pct ) VALUES (:as_of_date, :convex_duration, :dispersion, :momentum_autocorr, :downside_volatility, :stress_index, :corr_6m_1m, :corr_1y_1m, :leadership_tilt, :disp_p40, :disp_p75, :expansion_velocity, :velocity_ewm, :geometry_state, :expansion_state, :leadership_state, :regime_tension_flag, :leadership_break_flag, :persistence_break_flag, :state_confidence, :universe_size, :state_version, :disp_pct, :dvol_z, :blowoff_state, :disp_off_high, :days_since_mania, :top25_corr, :top50_corr, :top25_resid_corr, :top50_resid_corr, :universe_corr, :top25_excess, :top25_resid_pct)"
 		insert_params = {
 			"as_of_date": self.as_of_date,
 			"convex_duration": int(self.convex_duration), 
@@ -611,7 +523,8 @@ class AdaptiveConvexMarketState:
 			"dvol_z": float(self.dvol_z),
 			"blowoff_state": self.blowoff_state,
 			"disp_off_high": float(self.disp_off_high),
-			"days_since_mania": int(min(self.days_since_mania, NO_MANIA_DAYS))
+			"days_since_mania": int(min(self.days_since_mania, NO_MANIA_DAYS)),
+			**{k: (None if getattr(self, k) is None else float(getattr(self, k))) for k in CROWDING_COLUMNS + ["top25_resid_pct"]}
 		}
 		try:
 			db.ExecSQL(sql_insert, insert_params)
@@ -649,7 +562,8 @@ class AdaptiveConvexMarketState:
 			"blowoff_state": self.blowoff_state,
 			"disp_off_high": float(self.disp_off_high),
 			"days_since_mania": int(min(self.days_since_mania, NO_MANIA_DAYS)),
-			"velocity_ewm": float(self.velocity_ewm)
+			"velocity_ewm": float(self.velocity_ewm),
+			**{k: getattr(self, k) for k in CROWDING_COLUMNS + ["top25_resid_pct"]}
 		}
 
 	def SaveVelocityEwmToSQL(self):
@@ -696,6 +610,16 @@ class StockPicker():
 		self._blended_rebuild_buffer = []
 		self.marketStateVersion = MARKET_STATE_VERSION	# 5.6: MarketStates rows this picker reads/writes (4.7 = two-phase build)
 		self.adaptiveStockCount = 0			# 5.6: > 0 = fixed adaptive stock count (TradeModelParams.adaptiveStockCount, _S<n>)
+		self.blendMaxPicks = 0				# 6.20: > 0 = names kept from the blended rolling window (TradeModelParams.blendMaxPicks, _N<n>); 0 = 15
+		self.weightCap = 0.0				# 6.20: > 0 = each stock capped at weightCap / number of stocks (TradeModelParams.weightCap, _WC<x>)
+		self.diversifierShare, self.diversifierCount, self.diversifierDaily, self.diversifierPoolPct, self.diversifierWindow, self.diversifierLookback = 0.0, 5, 5, 0.10, 28, 63	# 6.24 _DV: see SetDiversifier
+		self.diversifierStateShares, self._div_states, self._alt_history, self._div_cache, self._div_cache_key = {}, None, None, None, None
+		self.diversifierDispersionPct, self._div_disp = 0.0, None
+		self.diversifierPoolLow, self.diversifierMomentum = 0.0, 'PC_1Year'
+		self.meltupSpread = False			# 6.29: QUIET_MELTUP gets the MANIA_RUNNING floor and cap (TradeModelParams.meltupSpread, _MU)
+		self.clusterCap, self.clusterCorr = 0.0, 0.6	# 6.31: > 0 = cap on any correlated group of picks (TradeModelParams.clusterCap, _CC)
+		self.momentumSort = ''				# 6.30: '' or PC_9Month/PC_6Month in place of PC_1Year in filter ranking (_SM)
+		self.maniaGapPct = 0.0				# 6.28: > 0 = the mania gap gets the MANIA_RUNNING floor and cap (TradeModelParams.maniaGapPct, _MG<pct>)
 		self.postManiaDays = 0				# 5.9: > 0 = POST_MANIA length in trading days (TradeModelParams.postManiaDays, _PMD<n>)
 		self.dmaWeight = False				# 5.5: vote blend 200DMA weighting really applied (TradeModelParams.dmaWeight, _DMA)
 		self.adaptiveFilterSet = 1			# 5.4: AdaptiveConvex execution filter lists (1 = 4.6 lists, 2 = FS2; TradeModelParams.adaptiveFilterSet)
@@ -1068,16 +992,17 @@ class StockPicker():
 			df_work = base
 			if 'prep' in spec and callable(spec['prep']): df_work = spec['prep'](df_work)
 			df = df_work.loc[spec['mask'](df_work)]
-			df = df.loc[df[spec['sort']].notna()]	#6.5: no ranking value yet (history shorter than its lookback, no longer back-filled) - can't be ranked
+			sort_col = self.momentumSort if (self.momentumSort and spec['sort'] == 'PC_1Year') else spec['sort']	#6.30 _SM
+			df = df.loc[df[sort_col].notna()]	#6.5: no ranking value yet (history shorter than its lookback, no longer back-filled) - can't be ranked
 			if df.empty:
 				candidates[filter_option] = CASH_RESULT.copy()
 				continue
-			if vol_adjusted and spec['sort'].startswith('PC_'):
+			if vol_adjusted and sort_col.startswith('PC_'):
 				#5.1 _VA: return per unit of volatility; a stock with no volatility yet (under 60 days) ranks on the median
 				vol = df['Volatility_1Year'].fillna(df['Volatility_1Year'].median()).fillna(1.0).clip(lower=VOL_RANK_FLOOR)
-				df = df.assign(_rank=df[spec['sort']] / vol).sort_values('_rank', ascending=False).drop(columns='_rank')
+				df = df.assign(_rank=df[sort_col] / vol).sort_values('_rank', ascending=False).drop(columns='_rank')
 			else:
-				df = df.sort_values(spec['sort'], ascending=spec.get('ascending', False))
+				df = df.sort_values(sort_col, ascending=spec.get('ascending', False))
 			candidates[filter_option] = df.head(int(stocks_to_return))
 		return candidates
 
@@ -1108,9 +1033,10 @@ class StockPicker():
 			picks = self._blend_from_multiverse(multiverse_candidates, filters)
 			if self.rebuildBlendedPicks: self._blended_rebuild_buffer.append((pd.Timestamp(d), picks.copy(), len(self._tickerList)))
 			return picks
-		if not useRollingWindow: return compute_daily_picks(currentDate)
-		result = self._update_pick_history(currentDate=currentDate, compute_daily_picks=compute_daily_picks, max_picks=15, normalize=normalize)
+		if not useRollingWindow: return self._apply_cluster_cap(self._apply_diversifier(self._apply_weight_cap(compute_daily_picks(currentDate)), currentDate), currentDate)
+		result = self._update_pick_history(currentDate=currentDate, compute_daily_picks=compute_daily_picks, max_picks=self.blendMaxPicks if self.blendMaxPicks > 0 else 15, normalize=normalize)
 		if self.rebuildBlendedPicks: self._flush_blended_rebuild()
+		result = self._apply_cluster_cap(self._apply_diversifier(self._apply_weight_cap(result), currentDate), currentDate)	#6.20 _WC, 6.23 _DV, 6.31 _CC
 		if self.verbose:
 			print(result)
 			print("Pick history:", currentDate, self._pick_history["as_of_date"].min(), "→", self._pick_history["as_of_date"].max(), "trading_days:", self._pick_history["as_of_date"].nunique(), "rows:", len(self._pick_history))
@@ -1189,7 +1115,7 @@ class StockPicker():
 				db.ExecSQL(f"DELETE FROM {tableName} WHERE Date='" + str(current_date) + "'")
 				db.DataFrameToSQL(result, tableName=tableName, indexAsColumn=True, clearExistingData=False)
 			result=None
-		db.ExecSQL("sp_UpdateBlendedPicks")
+		UpdateLivePicks(db)	#12/2/26: + blended risk-off cash
 		db.Close()
 	
 	def UpdateStoredPicks(self, plan: dict, dryRun: bool = False, verbose: bool = False):
@@ -1211,12 +1137,13 @@ class StockPicker():
 		cfg = TradeModelParams.Production('adaptive')	#PicksAdaptiveDaily settings
 		do_a, do_b = 'adaptive' in starts, 'blended' in starts
 		saved = (self.adaptiveFilterSet, self.marketStateVersion, self.adaptiveStockCount)
+		saved_div = (self.diversifierShare, self.clusterCap, self._div_disp, self._alt_history)
 		if do_a:
 			self.adaptiveFilterSet, self.marketStateVersion, self.adaptiveStockCount = cfg.adaptiveFilterSet, cfg.marketStateVersion, cfg.adaptiveStockCount
+			self.SetDiversifier(cfg); self._alt_history = None	#6.33: production sleeve + cluster cap (adaptive picks only)
 			self._pick_history, self._adaptive_history_df, self._last_market_state, self.convex_duration = None, None, None, 0
+		a_div = (self.diversifierShare, self.clusterCap)
 		risk = IndexRiskSwitch(warmStart, endDate) if do_a and cfg.riskOffExposure < 1.0 else None
-		flag_cfg = TradeModelParams.SwingFlags()	#11/22/26 trade flags
-		flag_risk = risk if risk is not None else IndexRiskSwitch(warmStart, endDate)
 		cal = PricingData(CONSTANTS.CASH_TICKER)
 		cal.LoadHistory(requestedStartDate=warmStart, requestedEndDate=endDate)
 		dates = cal.historicalPrices.sort_index().index.unique()
@@ -1237,9 +1164,7 @@ class StockPicker():
 			r['Date'] = d
 			r['TotalStocks'] = len(self._tickerList)
 			r.index.name = 'Ticker'
-			flags = [_swing_flag_row(price_map.get(t), d, flag_risk.IsRiskOff(d), flag_cfg) if t != CONSTANTS.CASH_TICKER else _NO_FLAGS for t in r.index]	#11/22/26
-			r = pd.concat([r, pd.DataFrame(flags, index=r.index, columns=SWING_FLAG_COLUMNS)], axis=1)
-			rows.append(r[['Date', 'TargetHoldings', 'TotalStocks'] + SWING_FLAG_COLUMNS])
+			rows.append(r[['Date', 'TargetHoldings', 'TotalStocks']])	#12/2/26: trade flags dropped (no edge in the 11/22 swing tests)
 		db = PTADatabase()
 		for (y, mth), month_dates in dates.to_series().groupby([dates.year, dates.month]):
 			tickers = TickerLists.GetTickerListSQL(year=int(y), month=int(mth), TopN=CONSTANTS.MARKET_STATE_TOPN_TICKER_COUNT, filterByFundamentals=True, pointInTime=cfg.pointInTimeUniverse)	#6.2: point-in-time lists
@@ -1249,7 +1174,6 @@ class StockPicker():
 				print(f" UpdateStoredPicks: STOPPED - no universe for {int(y)}-{int(mth):02d} (run sp_UpdateEverything first)")
 				break
 			self.AlignToList(tickers, currentDate=month_dates.iloc[0])
-			price_map = {p.ticker: p for p in self.priceData}	#11/22/26 trade flags
 			rows = {m: [] for m in starts}
 			for d in month_dates:
 				if d >= recent and d >= first_write:	#recent days: the universe's prices must be in, or the state and picks are wrong
@@ -1267,7 +1191,9 @@ class StockPicker():
 				elif do_a and a_cash[d] and d >= starts['adaptive']:
 					add_row(rows['adaptive'], CASH_RESULT, d)
 				if do_b and d >= starts['blended']:
+					self.diversifierShare, self.clusterCap = 0.0, 0.0	#6.33: PicksBlendedDaily stays raw; blended's sleeve/cap go on the live picks (UpdateLivePicks)
 					add_row(rows['blended'], self.GetPicksBlended(currentDate=d, filterOptions=PRODUCTION_BLEND, useRollingWindow=False, normalize=False), d)
+					self.diversifierShare, self.clusterCap = a_div
 			for m, rr in rows.items():
 				if not rr and stopped: continue	#6.6: a month with no rows is still cleared (old rows must not survive a rebuild), unless the run stopped in it
 				df = pd.concat(rr) if rr else None
@@ -1281,6 +1207,7 @@ class StockPicker():
 			if verbose or mth == 12: print(f"  {int(y)}-{int(mth):02d}: " + ", ".join(f"{m} {n} days" for m, n in written.items()) + f", {len(self._tickerList)} tickers")
 			if stopped: break
 		self.adaptiveFilterSet, self.marketStateVersion, self.adaptiveStockCount = saved
+		self.diversifierShare, self.clusterCap, self._div_disp, self._alt_history = saved_div
 		for m, n in written.items(): print(f" UpdateStoredPicks {_STORED_TABLES[m]}: {n} days" + (" (dry run, nothing written)" if dryRun else " written"))
 		return {_STORED_TABLES[m]: (pd.concat(v) if v else None) for m, v in out.items()}
 
@@ -1448,6 +1375,7 @@ class StockPicker():
 			dvol_z=float(f("dvol_z")),
 			disp_off_high=float(f("disp_off_high", 1.0)),
 			days_since_mania=int(f("days_since_mania", NO_MANIA_DAYS)),
+			**{k: (None if row.get(k) is None or pd.isna(row.get(k)) else float(row.get(k))) for k in CROWDING_COLUMNS + ["top25_resid_pct"]},
 		)
 
 	def _preload_state_history(self, beforeDate: pd.Timestamp):
@@ -1547,7 +1475,35 @@ class StockPicker():
 				universe_size = universe_size or len(candidate_universe), #Note: this was the size requested, not necessarily the size found (0 = use the size found)
 				state_version = self.marketStateVersion
 				)
+			self._set_crowding(market_state, forDate)	#6.34
 		return market_state
+
+	def _set_crowding(self, state, forDate):
+		"""6.34: the leader-crowding measures (CrowdingMeasures) on this picker's universe; left None if they can't be measured."""
+		try:
+			d = ToTimestamp(forDate)
+			key = tuple(sorted(self._tickerList))	#the picker trims its prices to ~80 rows before its start; the 12-month ranking needs a year
+			cl = getattr(self, "_crowd_close", None)
+			if getattr(self, "_crowd_key", None) != key or cl is None or cl.index.max() < d or cl.index.min() > d - pd.Timedelta(days=380):
+				db = PTADatabase()
+				if not db.Open(): return
+				hi = max(d, ToTimestamp(self._endDate)) if self._endDate is not None else d
+				fr = []
+				for i in range(0, len(key), 300):
+					inl = ",".join("'" + x.replace("'", "''") + "'" for x in key[i:i + 300])
+					fr.append(db.DataFrameFromSQL(f"SELECT Ticker, [Date], [Close] FROM PricesDaily WHERE Ticker IN ({inl}) AND [Date] >= :a AND [Date] <= :b", {"a": d - pd.Timedelta(days=400), "b": hi}))
+				db.Close()
+				px = pd.concat(fr); px['Date'] = pd.to_datetime(px['Date'])
+				self._crowd_close, self._crowd_key = px.pivot_table(index='Date', columns='Ticker', values='Close', aggfunc='last').astype(float), key
+			close = self._crowd_close
+			if getattr(self, "_crowd_inx", None) is None or self._crowd_inx.index.max() < ToTimestamp(forDate):
+				p = PricingData('.INX')
+				p.LoadHistory(requestedStartDate=ToTimestamp(forDate) - pd.Timedelta(days=CONSTANTS.REQUIRED_LOOKBACK), requestedEndDate=max(ToTimestamp(forDate), ToTimestamp(self._endDate) if self._endDate is not None else ToTimestamp(forDate)))
+				self._crowd_inx = p.historicalPrices['Close'].astype(float).sort_index()
+				self._crowd_inx = self._crowd_inx[~self._crowd_inx.index.duplicated(keep='last')]
+			for k, v in CrowdingMeasures(close, list(self._tickerList), forDate, self._crowd_inx).items(): setattr(state, k, v)
+		except Exception as e:
+			print(f" Market state {pd.Timestamp(forDate).date()}: crowding not measured ({e})")
 
 	def _compute_state_confidence_from_history(self, new_state, window=5):
 		if self._adaptive_history_df is None or self._adaptive_history_df.empty:
@@ -1702,6 +1658,7 @@ class StockPicker():
 		#      so the vote boost logic has PathologyScore/LogDrawdown/PC_3Month available.
 		if len(self._tickerList) == 0: return CASH_RESULT.copy()	#6.1: empty list (a _PIT list in January 1980 has no prior month): no state can be built
 		filterOptions = [(0,250),(4,3),(8,3),(10,5)] + DEFAULT_BLEND
+		if self.adaptiveFilterSet in (4, 5): filterOptions += [(11,5)]	#6.32: sets 4/5 use filter 11
 		if self.adaptiveFilterSet >= 2: filterOptions += [(6,3),(9 + VA_FILTER_OFFSET,3),(4 + VA_FILTER_OFFSET,3)]	#set 2 votes with F6 at 3 stocks (DEFAULT_BLEND has it at 1), 9v and 4v
 		multiverse_candidates = self.GetHighestPriceMomentumMulti(currentDate=currentDate, filterOptions=filterOptions)
 		universe_size = len(multiverse_candidates[0])
@@ -1709,6 +1666,9 @@ class StockPicker():
 		if not market_state:
 			return CASH_RESULT.copy()
 		if self.postManiaDays > 0: market_state.post_mania_days = self.postManiaDays	#5.9 _PMD
+		if self.maniaGapPct > 0: market_state.mania_gap_pct = self.maniaGapPct	#6.28 _MG
+		if self.meltupSpread: market_state.meltup_spread = True	#6.29 _MU
+		if self._div_disp is not None: self._div_disp.Add(currentDate, market_state.dispersion)	#6.33: states built in this run join the gate
 		filters = market_state.GetExecutionFilters(filterSet=self.adaptiveFilterSet)
 		window_size = market_state.GetRollingWindowSize()
 		stock_count = self.adaptiveStockCount if self.adaptiveStockCount > 0 else market_state.GetStockCount()	#5.6 _S<n>
@@ -1722,7 +1682,178 @@ class StockPicker():
 		max_w = market_state.GetMaxWeight()
 		if max_w is not None:
 			todays_picks = self._cap_weights(todays_picks, max_w)   # 4.6-I
-		return todays_picks
+		return self._apply_cluster_cap(self._apply_diversifier(self._apply_weight_cap(todays_picks), currentDate), currentDate)	#6.20 _WC, 6.23 _DV, 6.31 _CC
+
+	def SetDiversifier(self, params):
+		"""6.24 _DV: copies the diversifier sleeve settings from a TradeModelParams (diversifierShare 0 = off)."""
+		self.diversifierShare = float(params.diversifierShare)
+		self.diversifierCount, self.diversifierDaily = int(params.diversifierCount), int(params.diversifierDaily)
+		self.diversifierPoolPct, self.diversifierWindow = float(params.diversifierPoolPct), int(params.diversifierWindow)
+		self.diversifierLookback = int(params.diversifierLookback)
+		self.diversifierStateShares = DiversifierStateShares(params.diversifierStateShares)	#raises on an unknown label
+		self._div_states = StoredStateLabels(params.marketStateVersion) if self.diversifierShare > 0 and self.diversifierStateShares else None
+		self.diversifierDispersionPct = float(getattr(params, 'diversifierDispersionPct', 0.0))
+		self.momentumSort = str(getattr(params, 'momentumSort', '') or '')	#6.30 _SM (both models)
+		self.clusterCap, self.clusterCorr = float(getattr(params, 'clusterCap', 0.0)), float(getattr(params, 'clusterCorr', 0.6))	#6.31 _CC (both models)
+		self.meltupSpread = bool(getattr(params, 'meltupSpread', False))	#6.29 _MU (adaptive; read here like maniaGapPct)
+		self.maniaGapPct = float(getattr(params, 'maniaGapPct', 0.0))	#6.28 _MG: not a sleeve setting; read here because AlphaTrader calls SetDiversifier for both models
+		self.diversifierPoolLow, self.diversifierMomentum = float(getattr(params, 'diversifierPoolLow', 0.0)), str(getattr(params, 'diversifierMomentum', 'PC_1Year'))
+		if self.diversifierMomentum not in DIVERSIFIER_MOMENTUM: raise ValueError(f"diversifierMomentum {self.diversifierMomentum} is not one of {sorted(DIVERSIFIER_MOMENTUM)}")
+		if not 0 <= self.diversifierPoolLow < self.diversifierPoolPct: raise ValueError(f"diversifierPoolLow {self.diversifierPoolLow} must be in [0, diversifierPoolPct {self.diversifierPoolPct})")
+		self._div_disp = StoredDispersionGate(params.marketStateVersion, self.diversifierDispersionPct) if self.diversifierShare > 0 and self.diversifierDispersionPct > 0 else None
+
+	def _diversifier_matrix(self):
+		"""Close and PC_1Year of every loaded ticker as date x ticker frames, plus the trading days (dates at least half the
+		tickers have a close). Rebuilt when the ticker list changes (AlignToList, monthly)."""
+		key = (tuple(sorted(self._tickerList)), self.diversifierMomentum)
+		if self._div_cache_key != key:
+			def frame(col):
+				return pd.concat({p.ticker: p.historicalPrices[col][~p.historicalPrices.index.duplicated(keep='last')] for p in self.priceData if col in p.historicalPrices.columns}, axis=1).sort_index().astype(float)
+			close, pc1 = frame('Close'), frame(self.diversifierMomentum)	#6.27: the ranking column
+			cal = close.index[close.notna().sum(axis=1) >= max(1, close.shape[1] // 2)]
+			self._div_cache, self._div_cache_key = (close, pc1, cal), key
+		return self._div_cache
+
+	def _alternative_daily(self, t, leaders):
+		"""6.24: day t's alternative picks - the diversifierDaily highest PC_1Year (> 0) stocks among the diversifierPoolPct of
+		the universe whose daily returns over the last diversifierLookback trading days (to t) correlate least with the
+		leaders' weighted basket. One vote each (TargetHoldings 1)."""
+		empty = pd.DataFrame(columns=['TargetHoldings', 'Point_Value'])
+		close, pc1, _ = self._diversifier_matrix()
+		lb = max(20, self.diversifierLookback)
+		pos = close.index.searchsorted(t, side='right')
+		if pos < lb + 1: return empty
+		c = close.iloc[pos - lb - 1:pos]
+		r = c.pct_change().iloc[1:]
+		ok = (r.notna().mean() >= 0.8) & c.iloc[-1].notna()
+		r = r.loc[:, ok].fillna(0.0)
+		lead = [x for x in leaders.index if x in r.columns]
+		if not lead: return empty
+		w = leaders[lead].astype(float)
+		basket = r[lead].to_numpy() @ (w / w.sum()).to_numpy()
+		cand = [x for x in r.columns if x not in leaders.index]
+		if not cand: return empty
+		R = r[cand].to_numpy()
+		Rc, bc = R - R.mean(axis=0), basket - basket.mean()
+		den = np.sqrt((Rc ** 2).sum(axis=0)) * np.sqrt((bc ** 2).sum())
+		with np.errstate(invalid='ignore', divide='ignore'):
+			corr = pd.Series(np.where(den > 0, (Rc * bc[:, None]).sum(axis=0) / den, np.nan), index=cand).dropna()
+		n = max(1, int(round(len(self._tickerList) * self.diversifierPoolPct)))
+		pool = corr.nsmallest(n).index
+		if self.diversifierPoolLow > 0: pool = pool[int(round(len(self._tickerList) * self.diversifierPoolLow)):]	#6.27: skip the least correlated
+		mom = pc1.iloc[:pos][pool].ffill(limit=5).iloc[-1].dropna()
+		mom = mom[mom > 0].nlargest(self.diversifierDaily)
+		return pd.DataFrame({'TargetHoldings': 1.0, 'Point_Value': 0.0}, index=mom.index)
+
+	def _diversifier_share(self, d):
+		"""6.24: the sleeve share for d - the largest diversifierStateShares value whose label is in the prior day's stored
+		state, else diversifierShare."""
+		if self._div_disp is not None and not self._div_disp.OnBefore(d): return 0.0	#6.26: dispersion below the gate
+		if self._div_states is None: return self.diversifierShare
+		labels = self._div_states.Before(d)
+		hits = [v for k, v in self.diversifierStateShares.items() if k in labels]
+		return max(hits) if hits else self.diversifierShare
+
+	def _apply_diversifier(self, picks, currentDate):
+		"""6.24 (TradeModelParams.diversifierShare, _DV<pct>): keep the leader picks and blend in a sleeve of stocks that move
+		differently from them, for leadership changes. Every trading day since the last call (the window's days before the
+		first call) gets its alternative picks (_alternative_daily, against the current leaders); the sleeve is the
+		diversifierCount names with the most votes over the last diversifierWindow trading days, not already leaders,
+		weighted by votes, at _diversifier_share of the stocks (scaled down when fewer names than diversifierCount). The
+		leaders are scaled to the rest; the cash row is untouched (risk-off cash is applied later, on the whole). 0 = unchanged."""
+		if self.diversifierShare <= 0 and not self.diversifierStateShares: return picks
+		if picks is None or picks.empty or not self.priceData: return picks
+		mask = picks.index != CONSTANTS.CASH_TICKER
+		leaders = picks.loc[mask, "TargetHoldings"].astype(float)
+		leaders = leaders[leaders > 0]
+		stock_total = float(leaders.sum())
+		if leaders.empty or stock_total <= 0: return picks
+		d = ToTimestamp(currentDate)
+		_, _, cal = self._diversifier_matrix()
+		h = self._alt_history
+		start = h['as_of_date'].max() if h is not None and len(h) else cal[max(0, cal.searchsorted(d, side='right') - self.diversifierWindow)] - pd.Timedelta(days=1)
+		for t in cal[(cal > start) & (cal <= d)]:
+			daily = self._alternative_daily(t, leaders).assign(as_of_date=t)
+			h = daily if h is None or not len(h) else pd.concat([h[h['as_of_date'] != t], daily])
+		if h is None or not len(h): return picks
+		days = cal[cal <= d][-self.diversifierWindow:]
+		h = h[h['as_of_date'] >= days[0]]
+		self._alt_history = h
+		votes = h.groupby(level=0)['TargetHoldings'].sum()
+		votes = votes[~votes.index.isin(picks.index)].sort_values(ascending=False).head(self.diversifierCount)
+		share = self._diversifier_share(d) * min(1.0, len(votes) / max(1, self.diversifierCount))
+		if votes.empty or share <= 0: return picks
+		picks = picks.copy()
+		picks.loc[mask, "TargetHoldings"] = picks.loc[mask, "TargetHoldings"].astype(float) * (1 - share)
+		for t, v in (votes / votes.sum()).items():
+			row = {c: 0.0 for c in picks.columns}
+			row["TargetHoldings"] = stock_total * share * float(v)
+			picks.loc[t] = row
+		if self.verbose: print(f" Diversifier {FormatDate(d)}: {', '.join(votes.index)} ({share:.0%} of the stocks)")
+		return picks
+
+	@staticmethod
+	def _correlation_groups(c: np.ndarray, threshold: float) -> np.ndarray:
+		"""6.31: average-linkage groups of a correlation matrix: groups merge while the average pairwise correlation between
+		them is >= threshold. Returns a group label per row."""
+		groups = [[i] for i in range(len(c))]
+		while len(groups) > 1:
+			best, pair = -2.0, None
+			for a in range(len(groups)):
+				for b in range(a + 1, len(groups)):
+					m = float(c[np.ix_(groups[a], groups[b])].mean())
+					if m > best: best, pair = m, (a, b)
+			if best < threshold: break
+			a, b = pair; groups[a] = groups[a] + groups[b]; del groups[b]
+		lab = np.empty(len(c), dtype=int)
+		for g, members in enumerate(groups): lab[members] = g
+		return lab
+
+	def _apply_cluster_cap(self, picks, currentDate):
+		"""6.31 (TradeModelParams.clusterCap, _CC<pct>): no group of picks whose 63-day daily returns move together (average
+		correlation >= clusterCorr) may hold more than clusterCap of the picks; each over-cap group is scaled down and the
+		excess goes to the cash row. 0 = unchanged."""
+		if self.clusterCap <= 0 or picks is None or picks.empty or not self.priceData: return picks
+		cash = CONSTANTS.CASH_TICKER
+		total = float(picks['TargetHoldings'].astype(float).sum())
+		w = picks.loc[picks.index != cash, 'TargetHoldings'].astype(float)
+		w = w[w > 0]
+		close, _, cal = self._diversifier_matrix()
+		names = [t for t in w.index if t in close.columns]
+		if len(names) < 2 or total <= 0: return picks
+		days = cal[cal <= ToTimestamp(currentDate)][-(CLUSTER_LOOKBACK + 1):]
+		r = close.loc[days, names].pct_change(fill_method=None).iloc[1:]
+		c = np.array(r.corr(min_periods=20).fillna(0.0).clip(-1, 1).to_numpy(), dtype=float)
+		np.fill_diagonal(c, 1.0)
+		lab = self._correlation_groups(c, self.clusterCorr)
+		ws = w[names]
+		sums = ws.groupby(lab).sum()
+		over = sums[sums > self.clusterCap * total + 1e-12]
+		if over.empty: return picks
+		picks = picks.copy(); excess = 0.0
+		for g, s in over.items():
+			members = [n for n, l in zip(names, lab) if l == g]
+			scale = self.clusterCap * total / s
+			picks.loc[members, 'TargetHoldings'] = picks.loc[members, 'TargetHoldings'].astype(float) * scale
+			excess += s * (1 - scale)
+		if cash in picks.index: picks.loc[cash, 'TargetHoldings'] = float(picks.loc[cash, 'TargetHoldings']) + excess
+		else:
+			row = {c_: 0.0 for c_ in picks.columns}; row['TargetHoldings'] = excess; picks.loc[cash] = row
+		if self.verbose: print(f" Cluster cap {FormatDate(ToTimestamp(currentDate))}: {excess / total:.0%} to cash")
+		return picks
+
+	def _apply_weight_cap(self, picks):
+		"""6.20 (TradeModelParams.weightCap, _WC<x>): cap each stock at weightCap / number of stocks, the excess spread over
+		the others by their votes (_cap_weights); weightCap <= 1 = equal weight. The cash row is untouched. 0 = unchanged."""
+		if self.weightCap <= 0 or picks is None or picks.empty: return picks
+		mask = picks.index != CONSTANTS.CASH_TICKER
+		n = int(mask.sum())
+		if n < 2: return picks
+		if self.weightCap <= 1:
+			picks = picks.copy()
+			picks.loc[mask, "TargetHoldings"] = float(picks.loc[mask, "TargetHoldings"].astype(float).sum()) / n
+			return picks
+		return self._cap_weights(picks, self.weightCap / n)
 
 	@staticmethod
 	def _cap_weights(picks, max_w):
@@ -1791,66 +1922,8 @@ def Generate_Picks_For_SQL_DateRange(startYear:int=None, years: int=0, TopN=CONS
 	db.Close()
 
 #-------------------------------------------- 5.7: stored picks tables (PicksBlendedDaily, PicksAdaptiveDaily) -----------------------------------------------
-#11/22/26 trade flags: each stored pick row carries the swing features on the closes before its date and the flag under
-#TradeModelParams.SwingFlags() - Signal TRIM (sell part at the open, buy back TrimBuyBackPct below the sale) or PULL (buy
-#more at the open, sell the extra PullSellPct above the fill); RiskOff = the .INX 200-day switch on the prior close.
-SWING_FLAG_COLUMNS = ['ChannelZ', 'Move5', 'Vol20', 'RiskOff', 'Signal', 'TrimBuyBackPct', 'PullSellPct']
-_NO_FLAGS = (None,) * len(SWING_FLAG_COLUMNS)
-def _swing_flags(closes, riskOff: bool, cfg: TradeModelParams) -> tuple:
-	f = SwingFeatures(closes)
-	if f is None: return (None, None, None, bool(riskOff), None, None, None)
-	vol, z, move5 = f
-	trim_pct, pull_pct = SwingLimitPcts(vol, cfg)
-	return (round(z, 4), round(move5, 4), round(vol, 6), bool(riskOff), SwingFlag(vol, z, move5, riskOff, cfg), round(trim_pct, 5), round(pull_pct, 5))
-def _swing_flag_row(ph, d, riskOff: bool, cfg: TradeModelParams) -> tuple:
-	if ph is None or ph.historicalPrices is None or 'Close' not in ph.historicalPrices.columns: return _NO_FLAGS
-	hp = ph.historicalPrices
-	i = hp.index.searchsorted(d, side='left')	#closes before the pick date
-	return _swing_flags(hp['Close'].to_numpy(dtype=float)[max(0, i - 41):i], riskOff, cfg)
-
-def BackfillSwingFlags(replace: bool = False, verbose: bool = True) -> dict:
-	"""Fills the trade-flag columns of PicksAdaptiveDaily and PicksBlendedDaily from PricesDaily for rows that don't have
-	them (replace=True: every row, e.g. after changing TradeModelParams.SwingFlags). Same calculation as UpdateStoredPicks."""
-	cfg = TradeModelParams.SwingFlags()
-	db = PTADatabase()
-	if not db.Open(): return {}
-	done = {}
-	try:
-		for table in _STORED_TABLES.values():
-			where = "" if replace else " AND ChannelZ IS NULL AND Signal IS NULL AND RiskOff IS NULL"
-			rows = db.DataFrameFromSQL(f"SELECT Date, Ticker FROM {table} WHERE Ticker <> '{CONSTANTS.CASH_TICKER}'{where}")
-			if rows is None or rows.empty:
-				done[table] = 0
-				continue
-			rows['Date'] = pd.to_datetime(rows.Date)
-			risk = IndexRiskSwitch(rows.Date.min() - pd.Timedelta(days=10), rows.Date.max())
-			out = []
-			tickers = sorted(rows.Ticker.unique())
-			for i in range(0, len(tickers), 150):
-				chunk = tickers[i:i + 150]
-				inlist = ",".join("'" + t.replace("'", "''") + "'" for t in chunk)
-				lo = (rows[rows.Ticker.isin(chunk)].Date.min() - pd.Timedelta(days=120)).strftime('%Y-%m-%d')
-				px = db.DataFrameFromSQL(f"SELECT Ticker, Date, [Close] c FROM PricesDaily WHERE Ticker IN ({inlist}) AND Date >= '{lo}' AND [Close] > 0")
-				px['Date'] = pd.to_datetime(px.Date)
-				want = rows[rows.Ticker.isin(chunk)].groupby('Ticker').Date.apply(list)
-				for t, g in px.sort_values('Date').groupby('Ticker'):
-					dates, closes = g.Date.to_numpy(), g.c.to_numpy(dtype=float)
-					for d in want.get(t, []):
-						k = dates.searchsorted(np.datetime64(d), side='left')
-						out.append((d, t) + _swing_flags(closes[max(0, k - 41):k], risk.IsRiskOff(d), cfg))
-			df = pd.DataFrame(out, columns=['Date', 'Ticker'] + SWING_FLAG_COLUMNS)
-			db.ExecSQL("IF OBJECT_ID('dbo.SwingFlagsStaging') IS NOT NULL DROP TABLE dbo.SwingFlagsStaging")
-			db.DataFrameToSQL(df, tableName='SwingFlagsStaging')
-			db.ExecSQL(f"""UPDATE p SET ChannelZ = s.ChannelZ, Move5 = s.Move5, Vol20 = s.Vol20, RiskOff = s.RiskOff, Signal = s.Signal,
-				TrimBuyBackPct = s.TrimBuyBackPct, PullSellPct = s.PullSellPct
-				FROM {table} p INNER JOIN dbo.SwingFlagsStaging s ON s.Ticker = p.Ticker AND s.Date = p.Date""")
-			db.ExecSQL("DROP TABLE dbo.SwingFlagsStaging")
-			done[table] = len(df)
-			if verbose: print(f" BackfillSwingFlags {table}: {len(df):,} rows, signals {df.Signal.value_counts().to_dict()}")
-	finally:
-		db.Close()
-	return done
-
+#12/2/26: the 11/22/26 trade-flag columns (ChannelZ, Move5, Vol20, RiskOff, Signal, TrimBuyBackPct, PullSellPct) and
+#BackfillSwingFlags were removed: the swing tests showed no edge. The columns are cleared (NULL) until they are dropped.
 _STORED_TABLES = {'blended': 'PicksBlendedDaily', 'adaptive': 'PicksAdaptiveDaily'}
 
 def StoredPicksPlan(models=('blended', 'adaptive'), startDate=None, endDate=None, redoDays: int = 3, regenerateStates: bool = False, dryRun: bool = False):
@@ -1897,8 +1970,8 @@ def StoredPicksPlan(models=('blended', 'adaptive'), startDate=None, endDate=None
 #-------------------------------------------- 5.6: two-phase MarketStates build (state version 4.7) -----------------------------------------------
 _DERIVED_COLUMNS = ["stress_index", "disp_p40", "disp_p75", "expansion_velocity", "velocity_ewm", "geometry_state", "expansion_state", "leadership_state",
 	"regime_tension_flag", "leadership_break_flag", "persistence_break_flag", "state_confidence", "disp_pct", "dvol_z", "blowoff_state",
-	"disp_off_high", "days_since_mania", "convex_duration"]
-_HIST_COLUMNS = ["dispersion", "momentum_autocorr", "downside_volatility", "stress_index", "disp_pct", "dvol_z", "expansion_velocity", "convex_duration", "mode_label"]
+	"disp_off_high", "days_since_mania", "convex_duration", "top25_resid_pct"]
+_HIST_COLUMNS = ["dispersion", "momentum_autocorr", "downside_volatility", "stress_index", "disp_pct", "dvol_z", "expansion_velocity", "convex_duration", "top25_resid_corr", "mode_label"]
 
 def DeriveStateFields(state: AdaptiveConvexMarketState, hist: pd.DataFrame):
 	"""Fills a state's history-dependent fields from its raw measures and the PRIOR stored states (hist: rows before
@@ -1959,6 +2032,11 @@ def DeriveStateFields(state: AdaptiveConvexMarketState, hist: pd.DataFrame):
 		state.convex_duration = (int(prev["convex_duration"]) if prev is not None else 0) + 1
 	vel = ([float(x) for x in h["expansion_velocity"].tail(4)] if n else []) + [state.expansion_velocity]
 	state.velocity_ewm = float(pd.Series(vel).ewm(span=5, adjust=False).mean().iloc[-1])
+	state.top25_resid_pct = None	#6.34: crowding percentile against the prior states (as MarketCrowding.top25_resid_pct)
+	v = state.top25_resid_corr
+	if v is not None and n and "top25_resid_corr" in h.columns:
+		prior = pd.to_numeric(h["top25_resid_corr"], errors="coerce").dropna()
+		if len(prior) >= CROWDING_PCT_MIN: state.top25_resid_pct = float((prior < v).mean())
 	return state
 
 def BuildMarketStatesRaw(startDate, endDate, stateVersion: float = MARKET_STATE_VERSION_2PHASE, verbose: bool = False):
@@ -2059,6 +2137,44 @@ class IndexRiskSwitch:
 		e = 1.0 - (1.0 - exposure) * float(prior.mean())
 		return float(min(1.0, round(e / RISK_OFF_SMOOTH_STEP) * RISK_OFF_SMOOTH_STEP))
 
+class PostBearIndexWindow:
+	"""6.21 (_IX<n>): the days .INX replaces the picks. A bear market = postBearMinRiskOff+ consecutive risk-off days of the
+	.INX 200-day switch (IndexRiskSwitch, 2% band). 'reentry': active for postBearIndexDays trading days from the first risk-on
+	day after it; 'bear': from the day the risk-off run reaches postBearMinRiskOff until then. Daniel and Moskowitz (2016): the
+	first rally after a bear market belongs to beaten-down stocks a 12-month momentum list doesn't hold. Like IsRiskOff,
+	IsActive(date) reads the prior trading day's state, so the switch is known before the day's picks."""
+	def __init__(self, params):
+		s = IndexRiskSwitch(ToTimestamp(params.startDate) - pd.DateOffset(years=3), params.endDate).state	#3 years: a bear's start before the run
+		risk_off = s.to_numpy()
+		active = np.zeros(len(risk_off), dtype=bool)
+		run = 0
+		for i, off in enumerate(risk_off):
+			if off:
+				run += 1
+				if params.postBearIndexFrom == 'bear' and run >= params.postBearMinRiskOff: active[i] = True
+			else:
+				if run >= params.postBearMinRiskOff: active[i:i + params.postBearIndexDays] = True
+				run = 0
+		self.active = pd.Series(active, index=s.index)
+		self._last = None
+	def IsActive(self, date) -> bool:
+		prior = self.active[self.active.index < ToTimestamp(date)]
+		return bool(prior.iloc[-1]) if len(prior) else False
+	def Changed(self, date) -> bool:
+		"""True when IsActive differs from the last call's answer (the caller re-picks)."""
+		a = self.IsActive(date)
+		changed = self._last is not None and a != self._last
+		self._last = a
+		return changed
+	@staticmethod
+	def Picks():
+		"""The index in place of the picks (same columns as CASH_RESULT)."""
+		r = pd.DataFrame(columns=['TargetHoldings', 'Point_Value'])
+		r.loc[POST_BEAR_INDEX_TICKER] = {'TargetHoldings': 1.0, 'Point_Value': 0}
+		r.index.name = 'Ticker'
+		return r
+
+POST_BEAR_INDEX_TICKER = '.INX'	#6.21: S&P 500 price index (no SPY in PricesDaily; price only, as the models' S&P comparisons)
 RISK_OFF_SMOOTH_STEP = 0.05	#6.12: smoothed exposure rounded to 5%, so the cash share changes in steps, not every day by 2.5%
 
 #-------------------------------------------- 5.9: momentum-leader risk-off switch -----------------------------------------------
@@ -2160,6 +2276,74 @@ def ApplyRiskOffExposure(picks: pd.DataFrame, exposure: float) -> pd.DataFrame:
 		picks.index.name = 'Ticker'
 	return picks
 
+def UpdateLivePicks(db) -> float:
+	"""12/2/26: the live PicksBlended / PicksAdaptive (rpt_TickersWorkingSet). sp_UpdateBlendedPicks builds them from the stored
+	picks: blended = 28-day sum of PicksBlendedDaily, top 15; adaptive = the latest PicksAdaptiveDaily day, which already holds
+	its risk-off cash row. Then blended's risk-off cash (TradeModelParams.Production('blended')) is applied here, after the
+	window and top 15, as the blended backtests apply it; PicksBlendedDaily stays un-windowed and cash-free (--db runs read it).
+	db must be open. Returns the blended invested share."""
+	db.ExecSQL("sp_UpdateBlendedPicks")
+	cfg = TradeModelParams.Production('blended')
+	d = db.ScalarListFromSQL("SELECT MAX([Date]) FROM PicksBlendedDaily")
+	if not d or d[0] is None: return 1.0
+	d = ToTimestamp(d[0])
+	cash = CONSTANTS.CASH_TICKER
+	live = db.DataFrameFromSQL("SELECT Ticker, TargetHoldings, DateCount, FirstDate, LastDate FROM PicksBlended")
+	if live is None or live.empty: return 1.0
+	live = live.set_index('Ticker')
+	picks = live[['TargetHoldings']].astype(float).assign(Point_Value=0.0)
+	changed = False
+	if cfg.diversifierShare > 0 or cfg.clusterCap > 0:	#6.33: sleeve + cluster cap after the window and top 15, as the blended backtests apply them
+		picks, changed = _live_blended_overlays(db, picks, d, cfg), True
+	risk = IndexRiskSwitch(d - pd.Timedelta(days=400), d)
+	e = 1.0
+	if cfg.riskOffExposure < 1.0: e = risk.SmoothedExposure(d, cfg.riskOffExposure, cfg.riskOffSmooth) if cfg.riskOffSmooth > 0 else (cfg.riskOffExposure if risk.IsRiskOff(d) else 1.0)
+	if e < 1.0: picks, changed = ApplyRiskOffExposure(picks, e), True	#keeps the cluster cap's cash
+	if not changed: return e
+	total = float(picks['TargetHoldings'].sum())
+	if total <= 0: return e
+	out = pd.DataFrame({'Ticker': picks.index, 'Allocation': picks['TargetHoldings'].values / total})
+	out['TargetHoldings'] = out['Allocation'] * 20	#as sp_UpdateBlendedPicks: TargetHoldings sum to 20
+	for c in ('DateCount', 'FirstDate', 'LastDate'): out[c] = [live[c].get(t) if t in live.index else None for t in out.Ticker]
+	out.loc[out.Ticker == cash, 'LastDate'] = d
+	db.ExecSQL("DELETE FROM PicksBlended")
+	db.DataFrameToSQL(out[['Ticker', 'TargetHoldings', 'Allocation', 'DateCount', 'FirstDate', 'LastDate']].replace({np.nan: None}), tableName='PicksBlended')
+	cash_share = float(out.loc[out.Ticker == cash, 'Allocation'].sum())
+	print(f" UpdateLivePicks: blended {1 - cash_share:.0%} invested ({cash_share:.0%} {cash}), risk-off {'on' if risk.IsRiskOff(d) else 'off'} ({e:.0%}) as of {FormatDate(d)}")
+	return e
+
+ALT_PICKS_TABLE = 'PicksAlternativeDaily'	#6.33: blended's daily sleeve candidates (one vote each), so each day is scored against that day's leaders
+def _live_blended_overlays(db, picks: pd.DataFrame, d: pd.Timestamp, cfg) -> pd.DataFrame:
+	"""6.33: the production sleeve and cluster cap on the live blended picks (28-day window, top 15). A picker on d's month universe
+	(the stored picks' universe) supplies the prices; the sleeve's vote window comes from PicksAlternativeDaily and the new days
+	are added to it."""
+	db.ExecSQL(f"""IF OBJECT_ID('dbo.{ALT_PICKS_TABLE}', 'U') IS NULL CREATE TABLE dbo.{ALT_PICKS_TABLE} (
+		[Date] DATE NOT NULL, Ticker VARCHAR(20) NOT NULL, TargetHoldings FLOAT NOT NULL, PRIMARY KEY ([Date], Ticker))""")
+	tickers = TickerLists.GetTickerListSQL(year=d.year, month=d.month, TopN=CONSTANTS.MARKET_STATE_TOPN_TICKER_COUNT, filterByFundamentals=True, pointInTime=cfg.pointInTimeUniverse)
+	if not tickers:
+		print(f" UpdateLivePicks: no universe for {d.year}-{d.month:02d}; blended sleeve/cluster cap skipped")
+		return picks
+	pk = StockPicker(startDate=d - pd.Timedelta(days=90), endDate=d)
+	pk.AlignToList(tickers, currentDate=d)
+	pk.SetDiversifier(cfg)
+	h = db.DataFrameFromSQL(f"SELECT [Date], Ticker, TargetHoldings FROM dbo.{ALT_PICKS_TABLE} WHERE [Date] >= :s AND [Date] <= :d", params={"s": d - pd.Timedelta(days=int(cfg.diversifierWindow * 1.6) + 10), "d": d})
+	last = None
+	if h is not None and len(h):
+		h['as_of_date'] = pd.to_datetime(h['Date']); last = h['as_of_date'].max()
+		pk._alt_history = h.set_index('Ticker')[['TargetHoldings', 'as_of_date']].assign(Point_Value=0.0)
+	out = pk._apply_cluster_cap(pk._apply_diversifier(picks, d), d)
+	nh = pk._alt_history
+	if nh is not None and len(nh):
+		nh = nh[nh['as_of_date'] > last] if last is not None else nh
+		if len(nh):
+			rows = pd.DataFrame({'Date': nh['as_of_date'].dt.date.values, 'Ticker': nh.index.values, 'TargetHoldings': nh['TargetHoldings'].astype(float).values})
+			for t in rows['Date'].unique(): db.ExecSQL(f"DELETE FROM dbo.{ALT_PICKS_TABLE} WHERE [Date] = :t", {"t": t})
+			db.DataFrameToSQL(rows, ALT_PICKS_TABLE)
+	sleeve = [t for t in out.index if t not in picks.index and t != CONSTANTS.CASH_TICKER]
+	cap_cash = float(out.loc[CONSTANTS.CASH_TICKER, 'TargetHoldings']) / float(out['TargetHoldings'].sum()) if CONSTANTS.CASH_TICKER in out.index else 0.0
+	print(f" UpdateLivePicks: blended sleeve {', '.join(sleeve) if sleeve else 'off (dispersion gate)'}; cluster cap {cap_cash:.0%} to cash")
+	return out
+
 STRICT_DATA_CODES = {	#6.10 TradeModelParams.strictData codes: the data a strict test requires of every stock in the universe
 	'gp': 'non-financial with GrossProfitToAssets in EdgarFundamentalsMonthly (filed before the month; ProfitabilityScreen)',
 }
@@ -2223,17 +2407,50 @@ def VolTargetOffLabels(volTargetOff: str) -> set:
 
 class StoredStateLabels:
 	"""6.11: blowoff and geometry labels of the stored MarketStates (one version, the canonical universe's), read once.
+	6.25: plus the leadership_state label (STABLE/TRANSITIONAL/ROTATING) for diversifierStateShares; volTargetOff's labels
+	don't include them, so its matches are unchanged.
 	Before(date) = the labels of the last stored day before date (known at that day's open), empty before the first row.
 	Blended and Adaptive runs read the same table, so the rule is the same for both."""
 	def __init__(self, stateVersion: float):
 		self.dates, self.labels = np.array([], dtype='datetime64[ns]'), []
 		db = PTADatabase()
 		if db.Open():
-			df = db.DataFrameFromSQL(f"SELECT asOfDate, blowoff_state, geometry_state FROM {CONSTANTS.ADAPTIVE_CONVEX_STATE_TABLE} WHERE state_version = :v ORDER BY asOfDate", params={"v": float(stateVersion)})
+			df = db.DataFrameFromSQL(f"SELECT asOfDate, blowoff_state, geometry_state, leadership_state FROM {CONSTANTS.ADAPTIVE_CONVEX_STATE_TABLE} WHERE state_version = :v ORDER BY asOfDate", params={"v": float(stateVersion)})
 			db.Close()
 			self.dates = pd.to_datetime(df.asOfDate).values.astype('datetime64[ns]')
-			self.labels = [{str(b).upper(), str(g).upper()} - {'NONE_', 'NAN'} for b, g in zip(df.blowoff_state, df.geometry_state)]
+			self.labels = [{str(b).upper(), str(g).upper(), str(l).upper()} - {'NONE_', 'NAN'} for b, g, l in zip(df.blowoff_state, df.geometry_state, df.leadership_state)]
 		if not len(self.dates): print(f" StoredStateLabels: no MarketStates rows for version {stateVersion}: volTargetOff never applies")
 	def Before(self, forDate) -> set:
 		i = int(np.searchsorted(self.dates, np.datetime64(pd.Timestamp(forDate), 'ns'), side='left')) - 1
 		return self.labels[i] if i >= 0 else set()
+
+class StoredDispersionGate:
+	"""6.26 (TradeModelParams.diversifierDispersionPct): whether the stored MarketStates dispersion of the last stored day before
+	a date is at or above the given percentile of all stored days up to and including that day (expanding, at least 250 days;
+	off before that), so no later data is used. Read once."""
+	MIN_DAYS = 250
+	def __init__(self, stateVersion: float, pct: float):
+		self.dates, self.on = np.array([], dtype='datetime64[ns]'), np.array([], dtype=bool)
+		db = PTADatabase()
+		if db.Open():
+			df = db.DataFrameFromSQL(f"SELECT asOfDate, dispersion FROM {CONSTANTS.ADAPTIVE_CONVEX_STATE_TABLE} WHERE state_version = :v AND dispersion IS NOT NULL ORDER BY asOfDate", params={"v": float(stateVersion)})
+			db.Close()
+			s = pd.Series(df.dispersion.astype(float).values, index=pd.to_datetime(df.asOfDate))
+			cut = s.expanding(self.MIN_DAYS).quantile(pct)
+			self.dates, self.on = s.index.values.astype('datetime64[ns]'), (s >= cut).fillna(False).values.astype(bool)
+			self.values = s.values.astype(float)
+		self.pct = pct
+		if not hasattr(self, 'values'): self.values = np.array([], dtype=float)
+		if not len(self.dates): print(f" StoredDispersionGate: no MarketStates dispersion for version {stateVersion}: the sleeve never applies")
+	def Add(self, forDate, dispersion) -> None:
+		"""6.33: a day whose state was built after the gate was read (the refresh rebuilds the current month's states as the picks
+		run). Only days after the last known one are added; the flag uses the same expanding percentile."""
+		if dispersion is None or not np.isfinite(float(dispersion)): return
+		t = np.datetime64(pd.Timestamp(forDate), 'ns')
+		if len(self.dates) and t <= self.dates[-1]: return
+		self.values = np.append(self.values, float(dispersion))
+		on = len(self.values) >= self.MIN_DAYS and float(dispersion) >= float(np.quantile(self.values, self.pct))
+		self.dates, self.on = np.append(self.dates, t), np.append(self.on, on)
+	def OnBefore(self, forDate) -> bool:
+		i = int(np.searchsorted(self.dates, np.datetime64(pd.Timestamp(forDate), 'ns'), side='left')) - 1
+		return bool(self.on[i]) if i >= 0 else False
