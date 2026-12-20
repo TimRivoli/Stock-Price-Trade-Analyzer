@@ -19,10 +19,12 @@ Steps, in order:
   2. invalid rows    - non-positive or missing prices
   3. shell years     - leading calendar years dominated by flat or zero-volume bars
                        (shell company / OTC history before the real listing)
-  4. no-trade bars   - flat bars (O=H=L=C) with zero volume: no trade happened that day
+  4. no-trade bars   - flat bars (O=H=L=C) with zero volume that repeat the prior close
   5. series breaks   - a gap of 45+ days where the price level changed 1.5x+, or where the
-                       part before it is under a year long: history before it is dropped
-                       (ticker reuse, e.g. an old company's data under a current symbol)
+                       part before it is under a year long. One segment is kept: the last for an
+                       active symbol (an old company's data under a current symbol), the longest for
+                       a .DL ticker (a post-delisting tail is dropped), or the one covering the most
+                       anchor_months (S&P member months) when given
   6. bar repairs     - an open/high/low far outside the day's open-close body is clipped
                        (flagged Repaired = 1)
   7. bad ticks       - a temporary price move that reverses (see SPIKE_TIERS): the close is
@@ -159,21 +161,42 @@ def _trim_shell_years(d):
     return d[keep], int((~keep).sum())
 
 
-def _cut_at_breaks(d):
+def _cut_at_breaks(d, keep="last", anchor_months=None):
+    """
+    Split the series at qualifying breaks and keep one segment:
+      keep="last"     the part after the last break (an old company's data under a current symbol)
+      keep="longest"  the segment with the most rows (a delisted company: what follows its last real
+                      trading day is OTC junk or a later company under the same code)
+      anchor_months   set of year*12+month-1 keys (e.g. S&P 500 member months): the segment holding the
+                      most of them wins; ties and no overlap fall back to `keep`
+    """
     if len(d) < 2:
         return d, 0
     days = np.diff(d.index.values).astype("timedelta64[D]").astype(int)
     close = d["Close"].to_numpy()
-    cut = None
+    cuts = []
     for k in np.where(days > GAP_DAYS)[0]:          # break between row k and row k+1
         before = np.median(close[max(0, k - 4):k + 1])
         after = np.median(close[k + 1:k + 6])
         ratio = max(after / before, before / after)
-        if ratio >= GAP_JUMP_RATIO or (k + 1) < GAP_MIN_SEGMENT:
-            cut = k + 1                              # keep the last qualifying break
-    if cut is None:
+        if ratio >= GAP_JUMP_RATIO or (k + 1) < GAP_MIN_SEGMENT:     # same breaks as before
+            cuts.append(k + 1)
+    if not cuts:
         return d, 0
-    return d.iloc[cut:], int(cut)
+    bounds = [0] + cuts + [len(d)]
+    segs = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+    if keep == "longest":
+        order = lambda ab: (ab[1] - ab[0], ab[0])
+    else:
+        order = lambda ab: ab[0]
+    if anchor_months:
+        mk = d.index.year * 12 + d.index.month - 1
+        hits = lambda ab: int(np.isin(mk[ab[0]:ab[1]], list(anchor_months)).sum())
+        best = max(segs, key=lambda ab: (hits(ab), order(ab)))
+    else:
+        best = max(segs, key=order)
+    a, b = best
+    return d.iloc[a:b], int(len(d) - (b - a))
 
 
 def _repair_bars(d):
@@ -375,8 +398,14 @@ def _level_reversal(jumps):
 
 
 def clean_price_history(df: pd.DataFrame, ticker: str = "", start_override=None,
-                        manual_splits=None) -> QualityResult:
-    """manual_splits: list of (date, ratio) from dbo.PriceManualSplits for this ticker."""
+                        manual_splits=None, keep_segment=None, anchor_months=None) -> QualityResult:
+    """
+    manual_splits: list of (date, ratio) from dbo.PriceManualSplits for this ticker.
+    keep_segment:  which part to keep at series breaks - "last" (default; "longest" for .DL tickers,
+                   see _cut_at_breaks). anchor_months: month keys the kept part should cover (S&P months).
+    """
+    if keep_segment is None:
+        keep_segment = "longest" if ".DL" in ticker.upper() else "last"
     st = dict(rows_in=0 if df is None else len(df), override_rows=0, manual_splits=0, invalid_rows=0,
               lead_rows=0, shell_rows=0, no_trade_rows=0, gap_rows=0, bar_fixes=0, spike_rows=0,
               block_rows=0, split_fixes=0, big_jumps=0, flat_pct=0, close_only_pct=0, rows_out=0)
@@ -408,10 +437,12 @@ def clean_price_history(df: pd.DataFrame, ticker: str = "", start_override=None,
     if not is_index_ticker(ticker):
         d, st["lead_rows"] = _trim_leading_outliers(d)
         d, st["shell_rows"] = _trim_shell_years(d)
-        no_trade = _flat(d) & _no_volume(d)
+        no_trade = _stale(d) & _no_volume(d)     # flat + zero volume + same close: no trade. A flat bar whose
+                                                 # close moves is close-only data with missing volume (common in
+                                                 # pre-2000 delisted histories) - removing it left fake gaps
         st["no_trade_rows"] = int(no_trade.sum())
         d = d[~no_trade]
-        d, st["gap_rows"] = _cut_at_breaks(d)
+        d, st["gap_rows"] = _cut_at_breaks(d, keep_segment, anchor_months)
         d, st["bar_fixes"] = _repair_bars(d)
         d, st["spike_rows"] = _repair_spikes(d)
         d, st["block_rows"] = _repair_level_blocks(d)

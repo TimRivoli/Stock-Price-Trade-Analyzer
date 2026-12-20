@@ -82,6 +82,24 @@ def ReadConfigString(section_name:str, value_name:str):
 		if "'" in r or '"' in r: r = ast.literal_eval(r)
 	return str(r)
 
+def PyodbcConnectionString(extra:str=''):
+	#pyodbc connection string from the [Database] settings in this project's config.ini (the settings PTADatabase uses).
+	#ConnectionString is used as-is when it is an ODBC string (contains DRIVER=); a SQLAlchemy URL there is ignored here.
+	#extra: more ODBC keywords to append, e.g. 'KeepAlive=30;KeepAliveInterval=5;'
+	cs = ReadConfigString('Database', 'ConnectionString')
+	if 'DRIVER=' in cs.upper(): return cs.rstrip(';') + ';' + extra
+	server = ReadConfigString('Database', 'DatabaseServer')
+	database = ReadConfigString('Database', 'DatabaseName')
+	username = ReadConfigString('Database', 'DatabaseUsername')
+	password = ReadConfigString('Database', 'DatabasePassword')
+	if not server or not database: raise RuntimeError('config.ini [Database] DatabaseServer and DatabaseName must be set')
+	s = 'DRIVER={ODBC Driver 18 for SQL Server};SERVER=' + server + ';DATABASE=' + database + ';'
+	if username and password:
+		s += 'UID=' + username + ';PWD={' + password.replace('}', '}}') + '};'
+	else:
+		s += 'Trusted_Connection=yes;'
+	return s + 'TrustServerCertificate=yes;' + extra
+
 def ReadConfigList(section_name:str, value_name:str):
 	r = ReadConfig(section_name, value_name)
 	if r == None: 

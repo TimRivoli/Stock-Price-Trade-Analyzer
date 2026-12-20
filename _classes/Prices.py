@@ -1,4 +1,4 @@
-import time, random, os, logging
+import time, random, os, logging, copy, weakref
 import numpy as np, pandas as pd
 import _classes.Constants as CONSTANTS
 from datetime import datetime, timedelta
@@ -61,6 +61,81 @@ class PriceSnapshot:
 			empty_values[0] = ticker
 			return cls(**dict(zip(columns, empty_values)))
 	
+def _physical_memory_gb():
+	#total physical memory in GB, or None if unknown (12/13/26, PricingData.AutoChunkYears)
+	try:
+		if os.name == 'nt':
+			import ctypes
+			class MS(ctypes.Structure): _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in ('total', 'avail', 'tpf', 'apf', 'tv', 'av', 'aev')]
+			m = MS(); m.dwLength = ctypes.sizeof(MS)
+			return m.total / 2**30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+		return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30
+	except Exception: return None
+
+#12/15/26: refresh guard. A Yahoo refresh rewrites the ticker's whole history. Genuine adjustments (splits, dividends,
+#Yahoo's tiny rescales) change every earlier day by the same factor; Yahoo's repair sometimes returns different values for
+#a few scattered old days (MNST, ADI, DHR glitch days), which silently changed backtests. GuardRefresh keeps the stored values
+#for those days (scaled by the surrounding factor), keeps the stored overlap untouched when the factor is a rounding-level
+#rescale, and accepts every real adjustment and every new day.
+GUARD_TOL = 0.005		#a day differs when any of Open/High/Low/Close is off the factor by more than 0.5% (and more than GUARD_ABS)
+GUARD_ABS = 0.001		#absolute floor, so rounding on sub-dollar adjusted prices doesn't count
+GUARD_MAX_RUN = 20		#a deviation that returns to the previous factor within this many days is a glitch; one that stays is a step (adjustment)
+GUARD_NOISE = 1e-4		#factor changes below 0.01% are rounding-level rescales: the stored overlap is kept as is
+GUARD_LOG = 'PriceRefreshGuard.log'
+
+def GuardRefresh(ticker: str, new: pd.DataFrame, old: pd.DataFrame):
+	"""new: downloaded history (Date index); old: the stored rows (same columns, Date index). Returns (rows to save, summary or None)."""
+	if old is None or len(old) < 20 or new is None or new.empty: return new, None
+	common = new.index.intersection(old.index)
+	common = common[(new.loc[common, 'Close'] > 0).values & (old.loc[common, 'Close'] > 0).values]
+	if len(common) < 20: return new, None
+	r = np.log(new.loc[common, 'Close'].values / old.loc[common, 'Close'].values)
+	n = len(r); lev = np.empty(n); bad = np.zeros(n, bool)
+	cur = float(np.median(r[:5])); i = 0
+	while i < n:
+		if abs(r[i] - cur) <= GUARD_TOL:
+			lev[i] = cur; i += 1; continue
+		j = next((k for k in range(i + 1, min(n, i + GUARD_MAX_RUN + 1)) if abs(r[k] - cur) <= GUARD_TOL), None)
+		if j is None:	#stays: a genuine step in the adjustment factor
+			cur = r[i]; lev[i] = cur; i += 1
+		else:
+			lev[i:j] = cur; bad[i:j] = True; i = j
+	f = pd.Series(np.exp(lev), index=common)
+	px = ['Open', 'High', 'Low', 'Close']
+	exp_ = old.loc[common, px].mul(f, axis=0)
+	off = (new.loc[common, px] - exp_).abs()
+	bad |= (off > np.maximum(GUARD_TOL * exp_.abs(), GUARD_ABS)).any(axis=1).values
+	vr = (new.loc[common, 'Volume'] / old.loc[common, 'Volume'].replace(0, np.nan)).dropna()
+	vf = float(vr.median()) if len(vr) else 1.0
+	def restore(dates, fac):
+		rows = old.loc[dates, [c for c in new.columns if c in old.columns]].copy()
+		rows[px] = rows[px].mul(fac, axis=0)
+		rows['Volume'] = rows['Volume'] * vf
+		return rows
+	out = new.copy()
+	quiet = np.abs(lev).max() < GUARD_NOISE and np.abs(np.diff(lev)).max(initial=0) < GUARD_NOISE
+	keep = common if quiet else common[bad]	#rounding-level rescale: keep every stored overlap day; otherwise only the glitch days
+	if len(keep):
+		rows = restore(keep, pd.Series(1.0, index=keep) if quiet else f.loc[keep])
+		if quiet: rows['Volume'] = old.loc[keep, 'Volume']
+		for c in rows.columns:	#12/19/26: stored rows can carry another dtype (SQL bit -> bool vs the download's int flags); pandas 3 refuses a lossy setitem
+			if c in out.columns and rows[c].dtype != out[c].dtype:
+				try: rows[c] = rows[c].astype(out[c].dtype)
+				except (TypeError, ValueError): out[c] = out[c].astype(object)
+		out.loc[keep, rows.columns] = rows
+	dropped = old.index[(old.index >= new.index.min()) & (old.index <= new.index.max())].difference(new.index)
+	if len(dropped):	#days Yahoo no longer returns inside the stored range: keep them, at the nearest factor
+		fac = f.reindex(f.index.union(dropped)).ffill().bfill().loc[dropped]
+		out = pd.concat([out, restore(dropped, fac)]).sort_index()
+	added = new.index[(new.index >= old.index.min()) & (new.index <= old.index.max())].difference(old.index)
+	nb = int(bad.sum())
+	if not (nb or len(dropped) or len(added)): return out, None
+	summary = f"{ticker}: kept {nb} stored day(s) that changed{' (' + ', '.join(d.strftime('%Y-%m-%d') for d in common[bad][:8]) + (' ...' if nb > 8 else '') + ')' if nb else ''}, restored {len(dropped)} dropped day(s), accepted {len(added)} new old-range day(s); factor {np.exp(lev[-1]):.6f}"
+	try:
+		with open(GUARD_LOG, 'a', encoding='utf-8') as fh: fh.write(f"{datetime.now():%Y-%m-%d %H:%M} {summary}\n")
+	except OSError: pass
+	return out, summary
+
 class PricingData:
 	_failed_tickers = set() #Global class variable for tracking lookup failures to prevent spamming download requests
 	
@@ -99,6 +174,166 @@ class PricingData:
 			else:
 				useDatabase = False
 		self.useDatabase = useDatabase
+
+	#-------------------------------------------- Shared copies (12/13/26) -----------------------------------------------
+	#One loaded copy per ticker serves every caller (StockPicker, TradingModel). Each caller gets its own object (a view) whose frames are
+	#copy-on-write slices of the copy, so a caller can change its object without touching anyone else's; a copy lives while a view of it does.
+	#Chunked mode (chunkYears > 0, backtest workers): copies hold only [the current date - REQUIRED_LOOKBACK, the current date + chunkYears].
+	#AdvanceTo(date) moves the current date; near a chunk's end each copy reloads from its original start (so every value is the same as a
+	#full load's: stats at a row depend only on the rows before it), recalculates, trims the past and refreshes its views. DataEpoch counts
+	#these moves, so callers that cache panels built from the frames know to rebuild them.
+	BATCH_TICKERS = 50			#BatchLoadHistory: tickers per SQL query
+	chunkYears = 0				#0 = off: copies hold the whole requested range
+	CHUNK_MARGIN_DAYS = 60		#extend when the current date comes within this many calendar days of a chunk's end
+	DataEpoch = 0
+	_asOf = None
+	_nextExtend = None
+	_shared = weakref.WeakValueDictionary()	#(ticker, chunked) -> newest copy behind Shared(); weak, so a copy is freed once no view holds it
+	_chunkedCopies = weakref.WeakSet()		#every live chunked copy (an older copy replaced in _shared stays here while a view holds it)
+
+	@classmethod
+	def Shared(cls, ticker:str, requestedStartDate:datetime, requestedEndDate:datetime, fullStats:bool=False, useDatabase:bool=True, database:PTADatabase=None, preloadedDf:pd.DataFrame=None, verbose:bool=False, chunked:bool=None):
+		"""A PricingData for ticker over [requestedStartDate, requestedEndDate] with stats calculated, as from LoadHistory + CalculateStats on a new
+		object, or None if it can't load. chunked: None = chunkYears decides; False = always the whole range (TradingModel: its calendar compares
+		row counts). Stats match a separate load's except long-memory EMAs and ~1e-12 rolling round-off when the shared copy was loaded from an
+		earlier start; prices are the same."""
+		if ticker == CONSTANTS.CASH_TICKER: return None
+		chunked = bool(cls.chunkYears) if chunked is None else (chunked and bool(cls.chunkYears))
+		start, end = cls._normalize_range(requestedStartDate, requestedEndDate)
+		base = cls._shared.get((ticker, chunked))
+		if base is None or not base._covers(start, end) or (fullStats and not base._sharedFullStats):
+			if base is not None and base._covers(start, end) and not chunked:
+				base = base._recalculated(fullStats=True)
+			else:
+				base = cls(ticker, useDatabase=useDatabase, database=database)
+				base._sharedRange, base._sharedStart, base._sharedFullStats, base._chunked = (start, end), requestedStartDate, fullStats, chunked
+				base._views = weakref.WeakSet()
+				if not base._load_shared(cls._chunk_end(start, end) if chunked else requestedEndDate, preloadedDf=preloadedDf, verbose=verbose): return None
+				if chunked: cls._chunkedCopies.add(base); cls._nextExtend = None
+			cls._shared[(ticker, chunked)] = base
+		return base._view(start, end)
+
+	@staticmethod
+	def AutoChunkYears() -> float:
+		#chunk years for this machine: PRICE_CHUNK_RANGE scaled over PRICE_CHUNK_MEMORY_GB of physical memory (smaller chunks where memory is short)
+		if CONSTANTS.PRICE_CHUNK_YEARS is not None: return float(CONSTANTS.PRICE_CHUNK_YEARS)
+		lo, hi = CONSTANTS.PRICE_CHUNK_RANGE
+		mlo, mhi = CONSTANTS.PRICE_CHUNK_MEMORY_GB
+		gb = _physical_memory_gb()
+		if gb is None: return float(hi)
+		return round(lo + (hi - lo) * min(1.0, max(0.0, (gb - mlo) / (mhi - mlo))), 1)
+
+	@classmethod
+	def ConfigureChunks(cls, years:float=0):
+		#chunked mode on (years > 0) or off for the runs that follow; forgets the previous run's date (backtest worker, per job)
+		cls.chunkYears, cls._asOf, cls._nextExtend = years, None, None
+
+	@classmethod
+	def SharedAvailable(cls, ticker:str, requestedStartDate:datetime, requestedEndDate:datetime) -> bool:
+		#True when Shared() can serve this range without loading (callers skip the ticker in batch SQL loads)
+		base = cls._shared.get((ticker, bool(cls.chunkYears)))
+		return base is not None and base._covers(*cls._normalize_range(requestedStartDate, requestedEndDate))
+
+	@classmethod
+	def AdvanceTo(cls, forDate):
+		#the date a run has reached (StockPicker and TradingModel call it as they move forward); extends chunked copies nearing their end
+		if forDate is None: return
+		cls._asOf = ToTimestamp(forDate)
+		if not cls.chunkYears: return
+		if cls._nextExtend is not None and cls._asOf < cls._nextExtend: return
+		nxt, moved = None, False
+		for base in list(cls._chunkedCopies):
+			if base._loadedEnd is not None and (base._sharedRange[1] is None or base._loadedEnd < base._sharedRange[1]):
+				if cls._asOf >= base._loadedEnd - timedelta(days=cls.CHUNK_MARGIN_DAYS): moved |= base._extend()
+				if base._sharedRange[1] is None or base._loadedEnd < base._sharedRange[1]:
+					due = base._loadedEnd - timedelta(days=cls.CHUNK_MARGIN_DAYS)
+					nxt = due if nxt is None else min(nxt, due)
+		cls._nextExtend = nxt if nxt is not None else pd.Timestamp.max
+		if moved: cls.DataEpoch += 1	#once per move, so callers rebuild their panels once
+
+	@classmethod
+	def _chunk_end(cls, start, end):
+		#a chunked copy loads to chunkYears past the current date (clamped into its range: a stale date from an earlier run counts as its start)
+		asOf = cls._asOf if (cls._asOf is not None and (start is None or cls._asOf >= start) and (end is None or cls._asOf <= end)) else start
+		if asOf is None: return end
+		e = asOf + timedelta(days=int(cls.chunkYears * 365.25))
+		return e if end is None or e < end else end
+
+	def _load_shared(self, loadEnd, preloadedDf=None, verbose=False) -> bool:
+		#(re)loads this copy from its original start to loadEnd, calculates stats and, when chunked, trims rows before the current date's lookback
+		p = PricingData(self.ticker, useDatabase=self.useDatabase, database=self.database)
+		if not p.LoadHistory(self._sharedStart, loadEnd, verbose=verbose, preloadedDf=preloadedDf): return False
+		raw = list(p.historicalPrices.columns)
+		if not p.CalculateStats(fullStats=self._sharedFullStats): return False
+		hp, lb = p.historicalPrices, p._lookbackBuffer
+		if self._chunked and PricingData._asOf is not None:
+			cut = PricingData._asOf - timedelta(days=CONSTANTS.REQUIRED_LOOKBACK)
+			if len(hp) and cut > hp.index.min(): hp, lb = hp.loc[hp.index >= cut], None	#rows a view may still read: the lookback before today
+		self._rawColumns, self.historicalPrices, self._lookbackBuffer = raw, hp, lb
+		self.historyStartDate, self.historyEndDate = hp.index.min(), hp.index.max()
+		self.pricesLoaded = self.statsLoaded = True
+		self._loadedEnd = PricingData._normalize_range(None, loadEnd)[1] if loadEnd is not None else None
+		return True
+
+	def _extend(self):
+		newEnd = PricingData._chunk_end(*self._sharedRange)
+		if newEnd is None or (self._loadedEnd is not None and newEnd <= self._loadedEnd): newEnd = self._sharedRange[1]
+		if self._load_shared(newEnd):
+			for v in list(self._views): self._fill_view(v)
+			return True
+		return False
+
+	def _covers(self, start, end) -> bool:
+		s, e = self._sharedRange
+		return (s is None or (start is not None and s <= start)) and (e is None or (end is not None and end <= e))
+
+	def _recalculated(self, fullStats:bool):
+		#a new (whole-range) copy with the stats recalculated from this one's raw prices (no reload)
+		n = copy.copy(self)
+		n.historicalPrices = self.historicalPrices[self._rawColumns]
+		n.statsLoaded = False
+		n.CalculateStats(fullStats=fullStats)
+		n._sharedFullStats, n._views = fullStats, weakref.WeakSet()
+		return n
+
+	def _view(self, start, end):
+		v = copy.copy(self)
+		v._viewRange, v._sharedBase, v._views = (start, end), self, None	#_sharedBase keeps the copy alive while this view is
+		self._views.add(v)
+		return v if self._fill_view(v) else None
+
+	def _fill_view(self, v) -> bool:
+		#v's frames: the copy's rows in v's range (those a separate load would keep) and, before its start, the raw rows as its lookback
+		start, end = v._viewRange
+		hp = self.historicalPrices
+		keep = np.ones(len(hp), dtype=bool)
+		if start is not None: keep &= hp.index >= start
+		if end is not None: keep &= hp.index <= end
+		v.historicalPrices = hp if keep.all() else hp.loc[keep]
+		v._lookbackBuffer = None
+		if start is not None:
+			lbStart = start - timedelta(days=CONSTANTS.REQUIRED_LOOKBACK)
+			earlier = hp.loc[(hp.index < start) & (hp.index >= lbStart), self._rawColumns]
+			lb = self._lookbackBuffer
+			lb = lb.loc[lb.index >= lbStart] if lb is not None and not lb.empty else None
+			parts = [x for x in (lb, earlier) if x is not None and not x.empty]
+			v._lookbackBuffer = pd.concat(parts) if parts else None
+		if v.historicalPrices.empty:
+			v.pricesLoaded = v.statsLoaded = False
+			return False
+		v.historyStartDate, v.historyEndDate = v.historicalPrices.index.min(), v.historicalPrices.index.max()
+		v.pricesLoaded = v.statsLoaded = True
+		return True
+
+	@staticmethod
+	def _normalize_range(requestedStartDate, requestedEndDate):
+		#the same adjustments LoadHistory makes to the requested dates
+		if requestedEndDate:
+			requestedEndDate = ToTimestamp(requestedEndDate)
+			requestedEndDate = min(requestedEndDate, _get_latest_non_us_holiday_bday(requestedEndDate))
+		if requestedStartDate:
+			requestedStartDate = ToTimestamp(requestedStartDate) - pd.offsets.BDay(0)
+		return requestedStartDate, requestedEndDate
 
 	def _assert_lookback_validity(self):
 		if self._lookbackBuffer is not None and not self._lookbackBuffer.empty:
@@ -274,6 +509,18 @@ class PricingData:
 
 		df["MA200"] = df["Close"].rolling(200).mean()	#11/18/26: always (was fullStats only) - Selection 5.5 dmaWeight reads Distance200DMA
 		df["Distance200DMA"] = df["Close"] / df["MA200"] - 1
+		#Selection 6.54 beta-test stats (base_filter candidates via dbo.BetaTests; no production rule reads them)
+		day_ret = df['Close'].pct_change()
+		df['MaxRet21'] = day_ret.rolling(tm, min_periods=5).max()	#largest one-day gain in the last month (MAX / lottery effect)
+		df['MaxLossZ'] = df['MaxLoss_1Year'] / (df['Volatility_1Year'] * np.sqrt(tm / ty))	#worst month in units of the stock's own monthly volatility
+		if 'Volume' in df.columns:
+			vol = df['Volume'].where(df['Volume'] > 0)
+			df['VolTrend'] = vol.rolling(63, min_periods=20).mean() / vol.rolling(ty, min_periods=60).mean()	#3-month vs 1-year average volume (rising turnover = crowding)
+			heavy = (day_ret < -2 * day_ret.rolling(60, min_periods=20).std()) & (vol > 3 * vol.rolling(50, min_periods=20).mean().shift(1))
+			df['BreakdownDays10'] = heavy.astype(float).rolling(10, min_periods=1).sum()	#heavy-volume down days in the last 2 weeks (big holders selling)
+		else:
+			df['VolTrend'] = np.nan
+			df['BreakdownDays10'] = np.nan
 		if fullStats:
 			df["Vol20"] = df["Return"].ewm(span=20, adjust=False).std() * (ty ** 0.5) # Annualized standard deviation
 			df["Vol60"] = df["Return"].ewm(span=60, adjust=False).std() * (ty ** 0.5)
@@ -652,11 +899,21 @@ class PricingData:
 		csvFile = os.path.join(self._dataFolderhistoricalPrices, f"{self.ticker}.csv")
 		df.reset_index().to_csv(csvFile, index=False)
 
-	def _save_to_sql(self, df):
+	def _save_to_sql(self, df, guard: bool = True):
 		if self.database is None:
 			return
 		if not self.database.Open():
 			return
+		if guard:	#12/15/26: keep stored values for days Yahoo changed without a genuine adjustment (GuardRefresh)
+			cols = [c for c in df.columns if c in ('Open', 'High', 'Low', 'Close', 'Volume', 'CloseRaw', 'VolumeRaw', 'Repaired')]
+			old = self.database.DataFrameFromSQL("SELECT [Date], [TimeStamp], " + ", ".join(f"[{c}]" for c in cols) + " FROM PricesDaily WHERE Ticker=CAST(:t AS varchar(20)) ORDER BY [Date]", {"t": self.ticker}, indexName="Date")
+			if old is not None and not old.empty:
+				old.index = pd.to_datetime(old.index).normalize()
+				ts = pd.to_datetime(old.pop('TimeStamp'))
+				old = old[~(ts < old.index + pd.Timedelta(days=1)).values]	#saved on its own trading day (partial or pre-market quote): provisional, Yahoo's new values replace it
+				df = df.copy(); df.index = pd.to_datetime(df.index).normalize()
+				df, summary = GuardRefresh(self.ticker, df, old[~old.index.duplicated()])
+				if summary: print(f" PriceGuard {summary}")
 		out = df.reset_index()
 		out['Ticker'] = self.ticker
 		out['Date'] = pd.to_datetime(out['Date']).dt.normalize()	#11/19/26: UTC-converted downloads were saved at 04:00/05:00 (HBI, IPG, K, SDS)
@@ -696,17 +953,21 @@ class PricingData:
 		#their normal per-ticker path for it.
 		if not tickers or database is None:
 			return {}
+		if PricingData.chunkYears and loadEndDate is not None:	#12/13/26: chunked mode needs rows only to the chunk's end (Shared() loads the rest later)
+			asOf = PricingData._asOf if PricingData._asOf is not None else (loadStartDate + timedelta(days=CONSTANTS.REQUIRED_LOOKBACK) if loadStartDate is not None else None)
+			if asOf is not None: loadEndDate = min(loadEndDate, asOf + timedelta(days=int(PricingData.chunkYears * 365.25)))
 		startParam = loadStartDate.to_pydatetime() if loadStartDate is not None else None
 		endParam = loadEndDate.to_pydatetime() if loadEndDate is not None else None
 		if verbose: print(f"Batch loading {len(tickers)} tickers from SQL dates [{FormatDate(loadStartDate)}, {FormatDate(loadEndDate)}]")
-		df = database.LoadMultiTickerPriceHistory(tickers, startParam, endParam)
-		if df is None or df.empty:
-			return {}
 		result = {}
-		for ticker, group in df.groupby('Ticker'):
-			g = _standardize_datetime_index(group.drop(columns=['Ticker']).set_index('Date'))
-			if g is not None and len(g) >= 2:
-				result[ticker] = g
+		for i in range(0, len(tickers), PricingData.BATCH_TICKERS):	#12/13/26: in groups, so one query's rows don't peak at several GB (45 years x 250 stocks: 3.7 GB)
+			df = database.LoadMultiTickerPriceHistory(tickers[i:i + PricingData.BATCH_TICKERS], startParam, endParam)
+			if df is None or df.empty: continue
+			for ticker, group in df.groupby('Ticker'):
+				g = _standardize_datetime_index(group.drop(columns=['Ticker']).set_index('Date'))
+				if g is not None and len(g) >= 2:
+					result[ticker] = g
+			del df
 		return result
 
 	def _load_history_csv(self, verbose: bool = False) -> pd.DataFrame | None:
@@ -736,10 +997,10 @@ class PricingData:
 			return None
 		return _standardize_datetime_index(df)
 
-	def _save_history(self, df: pd.DataFrame, verbose: bool = False):
+	def _save_history(self, df: pd.DataFrame, verbose: bool = False, guard: bool = True):
 		if self.useDatabase:
 			if verbose:	print(f"{self.ticker}: saving refreshed data to SQL")
-			self._save_to_sql(df)
+			self._save_to_sql(df, guard=guard)
 		else:
 			if verbose: print(f"{self.ticker}: saving refreshed data to CSV")
 			self._save_to_csv(df)
@@ -868,7 +1129,7 @@ class PricingData:
 			if verbose:	print(f" ReLoadHistory: {self.ticker}: refresh from Yahoo required and failed")
 			return False  
 		else:
-			self._save_history(df_yahoo, verbose)
+			self._save_history(df_yahoo, verbose, guard=False)	#full refresh: deliberately takes Yahoo's history as is
 		self.LoadHistory(verbose=verbose)
 
 	def SavePricesWithStats(self, includePredictions:bool=False, toDatebase:bool = False, verbose:bool=False):

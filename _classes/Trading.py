@@ -10,6 +10,10 @@ from _classes.DataIO import PTADatabase
 from _classes.Prices import PriceSnapshot, PricingData
 from _classes.Utility import *
 
+import sys as _sys, numpy as _np_v
+RUN_ENVIRONMENT = f"py{_sys.version.split()[0]} pd{pd.__version__} np{_np_v.__version__}"	#12/13/26: written with each result (TradeModelComparisons.Environment)
+PRICE_PRUNE_IDLE_DAYS = 90	#12/13/26: TradingModel drops a stock's price history after this many calendar days unheld, unordered and unread (0 = never); reloaded on demand
+PRICE_PRUNE_EVERY = 21		#12/13/26: trading days between prunes. 45-year runs held every traded stock's full history (~5 MB each, 2-4 GB by the end)
 from _classes.Params import SQLFriendlyMixin, TradeModelParams, TradeModelPerformanceMetrics, SwingFeatures	#11/21/26: moved to Params.py; re-exported here for existing imports
 
 @dataclass
@@ -105,6 +109,8 @@ class Portfolio:
 		self._commision_cost = 0
 		self.regulatoryFees = False	#6.30 _RF: sells pay the SEC Section 31 fee ($20.60 per $1M of principal) and the FINRA TAF ($0.000166 per share, max $8.30 per trade)
 		self.tradeCostPct = 0.0		#6.30 _TC: each fill pays this fraction of its value (buys fill above, sells below the price)
+		self.tradeBand = 0.0		#6.43 _NB: realignments skip changes smaller than this share of the portfolio to positions held and still targeted (entries and exits always trade)
+		self.tradeDelay = 0		#6.41 _TD1: 1 = orders fill from the next trading day (its open), not the day they are placed - picks use the placing day's full bar, close included, so a same-day fill is a look-ahead
 		self._asset_value = 0
 		self._total_cash = totalFunds
 		self._cash_committed_to_orders = 0
@@ -175,6 +181,7 @@ class Portfolio:
 				self._print(f" Buy order from {FormatDate(order.datePlaced)} has expired on {FormatDate(dateChecked)} ticker: {order.ticker}")
 				self._cancel_order(order)
 				continue
+			if self.tradeDelay and order.datePlaced >= dateChecked: continue	#6.41: placed today, fills from the next trading day
 			if not order.is_executable(price):
 				continue
 
@@ -210,6 +217,7 @@ class Portfolio:
 				continue
 			pos.latestPrice = price
 			if not pos.is_sell_pending(): continue
+			if self.tradeDelay and pos.dateSellOrderPlaced >= dateChecked: continue	#6.41
 			if pos.is_sell_expired(dateChecked):
 				self._print(f" Ticker: {pos.ticker} sell order from {FormatDate(pos.dateSellOrderPlaced)} has expired on {FormatDate(dateChecked)}")
 				pos.expire_sell()
@@ -476,6 +484,8 @@ class Portfolio:
 			self.dailyValue.to_csv(filePath)
 		
 class TradingModel(Portfolio):
+	ProgressHook = None			#12/13/26: optional callable(currentDate, percentComplete), set by the queue worker per job (ExtensiveTesting.progress_hook)
+	PROGRESS_SECONDS = 120		#how often ProcessDay calls it
 	#Extends Portfolio to trading environment for testing models
 	def __init__(self, modelName:str, startingTicker:str, startDate:datetime, durationInYears:int, totalFunds:int, trackHistory:bool=True, useDatabase:bool=True, useFullStats:bool=True, verbose:bool=False):
 		#pricesAsPercentages:bool=False would be good but often results in NaN values
@@ -499,7 +509,12 @@ class TradingModel(Portfolio):
 		self.customValue2 = None
 		self._NormalizePrices = False
 		self._swings = {}	#6.15 SwingTrade: ticker -> open trade-around-core round trip
+		self._lastUsed = {}	#12/13/26: ticker -> last date it was held, ordered or read (PRICE_PRUNE_IDLE_DAYS)
+		self._daysSincePrune = 0
 		self._pulls = {}	#6.17 SwingTrade: ticker -> open pullback lot
+		self._stop_peak, self._stopped = {}, {}	#6.62 StopLoss: ticker -> highest prior close since bought; ticker -> date stopped (cooldown)
+		self._stop_cooldown = 28
+		self._bounce_cfg, self._bounce_placed = None, {}	#6.63 _BX: (sigma, days, trigger) set by StopLoss(params); ticker -> date the bounce limit was placed
 		self.useFullStats = useFullStats
 		self.startingValue = totalFunds
 		self._dataFolderTradeModel = 'data/trademodel/'
@@ -534,6 +549,8 @@ class TradingModel(Portfolio):
 
 	def _recordTradeModelComparisonToSQL(self, params: TradeModelParams):
 		flat_data = params.to_sql_dict()    	
+		flat_data['Machine'] = socket.gethostname()	#12/13/26: which machine ran it (results differ slightly between machines: pair tests with same-machine baselines)
+		flat_data['Environment'] = RUN_ENVIRONMENT	#12/13/26: Python / pandas / numpy versions (they change results slightly too)
 		columns = ", ".join(flat_data.keys())
 		placeholders = ", ".join([f":{key}" for key in flat_data.keys()])   
 		sql = f"INSERT INTO TradeModelComparisons ({columns}) VALUES ({placeholders})"		
@@ -572,10 +589,9 @@ class TradingModel(Portfolio):
 	def AddTicker(self, ticker:str):
 		r = False
 		if not ticker in self._tickerList:
-			p = PricingData(ticker, useDatabase=self.useDatabase)
 			if self._verbose: print(' Loading price history for ' + ticker)
-			if p.LoadHistory(requestedStartDate=self.modelStartDate, requestedEndDate=self.modelEndDate): 
-				p.CalculateStats(fullStats=self.useFullStats)
+			p = PricingData.Shared(ticker, self.modelStartDate, self.modelEndDate, fullStats=self.useFullStats, useDatabase=self.useDatabase, chunked=False)	#12/13/26: shared with the picker (Prices.py); whole range: the calendar check below compares row counts
+			if p is not None:
 				if len(p.historicalPrices) > len(self.priceHistory[0].historicalPrices): #first element is used for trading day indexing, replace if this is a better match
 					self.priceHistory.insert(0, p)
 					self._tickerList.insert(0, ticker)
@@ -584,10 +600,25 @@ class TradingModel(Portfolio):
 					self._tickerList.append(ticker)
 				r = True
 				self._priceMap[p.ticker] = p
+				self._lastUsed[ticker] = self.currentDate
 				print(' AddTicker: Added ticker ' + ticker)
 			else:
 				print( ' AddTicker: Unable to download price history for ticker ' + ticker)
 		return r
+
+	def _PruneIdlePrices(self):
+		"""12/13/26: drop the price history of stocks not held, not ordered, not in a swing/pull and not read for PRICE_PRUNE_IDLE_DAYS
+		(never priceHistory[0], the trading calendar). GetPrice/GetPriceSnapshot/ProcessDay reload a dropped stock on demand, so results
+		are unchanged; only memory is saved."""
+		self._daysSincePrune = 0
+		keep = set(self._active_tickers()) | set(self._swings) | set(self._pulls) | {self.priceHistory[0].ticker}
+		cutoff = self.currentDate - pd.Timedelta(days=PRICE_PRUNE_IDLE_DAYS)
+		drop = [t for t in self._tickerList if t not in keep and self._lastUsed.get(t, self.currentDate) < cutoff]
+		if drop:
+			gone = set(drop)
+			self.priceHistory = [p for p in self.priceHistory if p.ticker not in gone]
+			for t in drop: self._priceMap.pop(t, None)
+			self._tickerList = [t for t in self._tickerList if t not in gone]
 
 	def RemoveTicker(self, ticker):
 		self.priceHistory = [p for p in self.priceHistory if p.ticker != ticker]
@@ -599,6 +630,7 @@ class TradingModel(Portfolio):
 		forDate = self.currentDate - pd.offsets.BDay(1) 
 		r = None
 		if ticker:
+			self._lastUsed[ticker] = self.currentDate
 			if not ticker in self._tickerList: self.AddTicker(ticker)
 			if ticker in self._tickerList:
 				for ph in self.priceHistory:
@@ -612,6 +644,7 @@ class TradingModel(Portfolio):
 		if ticker =='':
 			r = self.priceHistory[0].GetPriceSnapshot(forDate)
 		else:
+			self._lastUsed[ticker] = self.currentDate
 			if not ticker in self._tickerList:	self.AddTicker(ticker)
 			if ticker in self._tickerList:
 				for ph in self.priceHistory:
@@ -660,7 +693,7 @@ class TradingModel(Portfolio):
 		assert isinstance(shopBuyPercent, float), f"Expected float, got {type(shopBuyPercent).__name__}"
 		assert isinstance(shopSellPercent, float), f"Expected float, got {type(shopSellPercent).__name__}"
 		expireAfterDays = 3
-		tradeAtMarket = (shopBuyPercent == 0.0) and (shopSellPercent == 0.0)
+		sellAtMarket, buyAtMarket = (shopSellPercent == 0.0), (shopBuyPercent == 0.0)	#6.41: each side shops only when its own percent is set (was: both at market only when both were 0)
 		assetValue = sum(p.units * p.latestPrice for p in self._positions)
 		totalValue = self._total_cash + assetValue
 		if totalValue <= 0:
@@ -671,6 +704,10 @@ class TradingModel(Portfolio):
 		else: 
 			targetPositions = targetPositions.copy()
 			for ticker in targetPositions.index: self.AddTicker(ticker) #Should be handled by Buy but just in case
+			if self._stopped:	#6.62 _SL: stopped stocks stay out of the targets during the cooldown (their weight goes to the other picks)
+				for t in [t for t, d in self._stopped.items() if (self.currentDate - d).days > self._stop_cooldown]: del self._stopped[t]
+				out = targetPositions.index.isin(list(self._stopped))
+				if out.any() and (~out).any(): targetPositions.loc[out, 'TargetHoldings'] = 0.0
 		# Pandas 3.x raises TypeError when adding new rows via df.loc[new_label, col] = scalar
 		# into a typed float64 block.  Collect missing tickers first, then concat once.
 		missing_tickers = [p.ticker for p in self._positions if p.ticker not in targetPositions.index]
@@ -689,6 +726,8 @@ class TradingModel(Portfolio):
 				self._cancel_order(order)	#6.19: a pending pullback limit buy for a dropped stock
 		for p in self._positions:
 			if p.reasonForSale == 'Pull' and p.is_sell_pending() and not p.marketOrder and float(target_by_ticker.get(p.ticker, 0.0)) <= 0: p.marketOrder = True	#6.17: dropped - sell the pullback lot now
+			if p.reasonForSale == 'Bounce' and p.is_sell_pending() and float(target_by_ticker.get(p.ticker, 0.0)) > 0:	#6.63: back in the picks - keep it
+				p.expire_sell(); p.reasonForSale = ''; self._bounce_placed.pop(p.ticker, None)
 
 		TotalTargets = targetPositions['TargetHoldings'].sum()
 		if TotalTargets > 0:
@@ -711,6 +750,9 @@ class TradingModel(Portfolio):
 			lambda t: current_value_map.get(t, 0.0)
 		)
 		targetPositions['DeltaValue'] = targetPositions['TargetValue'] - targetPositions['CurrentValue']
+		if self.tradeBand > 0:	#6.43 _NB: no-trade band on top-ups and trims
+			small = (targetPositions['DeltaValue'].abs() < self.tradeBand * totalValue) & (targetPositions['CurrentValue'] > 0) & (targetPositions['TargetValue'] > 0)
+			targetPositions.loc[small, 'DeltaValue'] = 0.0
 
 		sells = targetPositions[targetPositions['DeltaValue'] < 0].copy()
 		buys = targetPositions[targetPositions['DeltaValue'] > 0].copy()
@@ -755,12 +797,22 @@ class TradingModel(Portfolio):
 				self._print(f" AlignPositions: Unable to get sell price for {ticker} on {self.currentDate}")
 				continue
 			target_sell = round(max(sn.Average, sn.Target) * (1 + shopSellPercent), 10)
-			price = target_sell if not tradeAtMarket else sn.Average
+			price = target_sell if not sellAtMarket else sn.Average
 			deltaValue = float(row['DeltaValue'])
 			unitsToSell = int(abs(deltaValue) / price)
+			if unitsToSell > 0 and self._bounce_cfg is not None and sellAtMarket and float(target_by_ticker.get(ticker, 0.0)) <= 0 and not ticker.startswith('.'):	#6.63 _BX: a full exit after a drop waits for a bounce
+				sig = self._swing_signal(ticker)
+				if sig is not None and sn.Close > 0 and (self._bounce_cfg[2] <= 0 or sig[2] < -self._bounce_cfg[2]):
+					limit = float(sn.Close) * (1 + self._bounce_cfg[0] * sig[0] * np.sqrt(self._bounce_cfg[1]))
+					units = sum(p.units for p in self._positions if p.ticker == ticker and not p.is_sell_pending())
+					if units > 0:
+						self.PlaceSell(ticker=ticker, units=units, price=limit, marketOrder=False, expireAfterDays=3650, reasonForSale='Bounce')
+						self._bounce_placed[ticker] = self.currentDate
+						self._print(f" AlignPositions: bounce exit {ticker} units={units} limit {limit:.2f} (close {sn.Close:.2f}, 5-day move {sig[2]:.1f} sigma)")
+						continue
 			if unitsToSell > 0:
-				self._print(f" AlignPositions: Sell {ticker} units={unitsToSell} @ ${price} (Mkt: {tradeAtMarket})")
-				self.PlaceSell(ticker=ticker, units=unitsToSell, price=price, marketOrder=tradeAtMarket, expireAfterDays=expireAfterDays, reasonForSale='ReAlignment')
+				self._print(f" AlignPositions: Sell {ticker} units={unitsToSell} @ ${price} (Mkt: {sellAtMarket})")
+				self.PlaceSell(ticker=ticker, units=unitsToSell, price=price, marketOrder=sellAtMarket, expireAfterDays=expireAfterDays, reasonForSale='ReAlignment')
 
 		# ---------------- EXECUTE BUYS ----------------
 		for ticker, row in buys.iterrows():
@@ -771,15 +823,15 @@ class TradingModel(Portfolio):
 				self._print(f" AlignPositions: Unable to get buy price for {ticker} on {self.currentDate}")
 				continue
 			target_buy = round(min(sn.Average, sn.Target) * (1-shopBuyPercent), 10)
-			price = target_buy if not tradeAtMarket else sn.Average
+			price = target_buy if not buyAtMarket else sn.Average
 			deltaValue = float(row['DeltaValue'])
 			availableFunds = self._total_cash - self._cash_committed_to_orders
 			maxUnits = int((availableFunds - self._commision_cost) / price)
 			unitsToBuy = int(deltaValue / price)
 			unitsToBuy = min(unitsToBuy, maxUnits)
 			if unitsToBuy > 0:
-				self._print(f" AlignPositions: Buy {ticker} units={unitsToBuy} @ ${price} (Mkt: {tradeAtMarket})")
-				self.PlaceBuy(ticker=ticker, price=price, units=unitsToBuy, marketOrder=tradeAtMarket, expireAfterDays=expireAfterDays)
+				self._print(f" AlignPositions: Buy {ticker} units={unitsToBuy} @ ${price} (Mkt: {buyAtMarket})")
+				self.PlaceBuy(ticker=ticker, price=price, units=unitsToBuy, marketOrder=buyAtMarket, expireAfterDays=expireAfterDays)
 
 	def TrimProfits(self, trimProfitsPercent: float = 6.0, maxTrimPctPortfolio: float = 0.35, expireAfterDays: int = 3, accelThreshold: float = 0.05, dmaThreshold: float = 0.07, minWeightToTrim: float = 0.035, trimFraction: float = 0.33):
 		if trimProfitsPercent <= 0:
@@ -860,6 +912,70 @@ class TradingModel(Portfolio):
 		i = hp.index.searchsorted(self.currentDate, side='left')	#closes before today
 		if i < self.SWING_WINDOW + 1: return None
 		return SwingFeatures(hp['Close'].to_numpy(dtype=float)[i - self.SWING_WINDOW - 1:i])
+
+	def ReversalTilt(self, candidates: pd.DataFrame, tilt: float) -> pd.DataFrame:
+		"""6.65 _SR: short-term reversal weighting of a re-pick's targets. Each stock row's TargetHoldings x (1 - tilt x tanh(move5 / 2)), move5 =
+		its 5-day move in sigma on the closes before today (_swing_signal), then the stock rows are rescaled to their original total (cash and
+		'.' series unchanged). A stock without 41 prior closes keeps its weight."""
+		if tilt <= 0 or candidates is None or candidates.empty or 'TargetHoldings' not in candidates.columns: return candidates
+		c = candidates.copy()
+		stock = np.array([t != CONSTANTS.CASH_TICKER and not str(t).startswith('.') for t in c.index])
+		if not stock.any(): return c
+		before = float(c.loc[stock, 'TargetHoldings'].sum())
+		mult = np.ones(len(c))
+		for i, t in enumerate(c.index):
+			if not stock[i]: continue
+			if t not in self._priceMap: self.AddTicker(t)
+			sig = self._swing_signal(t)
+			if sig is not None: mult[i] = 1 - tilt * np.tanh(sig[2] / 2)
+		c['TargetHoldings'] = c['TargetHoldings'].astype(float) * mult
+		after = float(c.loc[stock, 'TargetHoldings'].sum())
+		if after > 0: c.loc[stock, 'TargetHoldings'] *= before / after
+		return c
+
+	def StopLoss(self, params: TradeModelParams):
+		"""6.62 _SL / _SLP: trailing stop on each held stock (not cash or the risk-off assets, '.' tickers). The highest close since the stock was
+		bought (prior closes only) is tracked daily; when the prior close is below peak x (1 - stopLossSigma x 20-day daily vol x sqrt 20) - or
+		peak x (1 - stopLossPct) - the whole position is sold at today's open (market) and the stock stays out of the targets for
+		stopLossCooldown calendar days (AlignPositions). Stocks with orders pending are left alone that day."""
+		if params.bounceExitSigma > 0:	#6.63 _BX: settings for AlignPositions; an unfilled bounce limit turns into a market sell after bounceExitDays trading days
+			self._bounce_cfg = (params.bounceExitSigma, params.bounceExitDays, params.bounceExitTrigger)
+			if self._bounce_placed and self.currentDate.weekday() < 5:
+				for p in self._positions:
+					if p.reasonForSale == 'Bounce' and p.is_sell_pending() and not p.marketOrder:
+						d0 = self._bounce_placed.get(p.ticker)
+						if d0 is None or np.busday_count(pd.Timestamp(d0).date(), pd.Timestamp(self.currentDate).date()) >= params.bounceExitDays: p.marketOrder = True
+				live = {p.ticker for p in self._positions if p.reasonForSale == 'Bounce' and p.is_sell_pending()}
+				for t in [t for t in self._bounce_placed if t not in live]: del self._bounce_placed[t]
+		if not (params.stopLossSigma > 0 or params.stopLossPct > 0) or self.currentDate.weekday() >= 5: return
+		self._stop_cooldown = params.stopLossCooldown
+		held = {p.ticker for p in self._positions if not p.is_sell_pending() and p.ticker != CONSTANTS.CASH_TICKER and not p.ticker.startswith('.')}
+		for t in [t for t in self._stop_peak if t not in held]: del self._stop_peak[t]
+		busy = {p.ticker for p in self._positions if p.is_sell_pending()} | {o.ticker for o in self._pendingBuys}
+		for ticker in sorted(held):
+			ph = self._priceMap.get(ticker)
+			if ph is None or ph.historicalPrices is None or 'Close' not in ph.historicalPrices.columns: continue
+			hp = ph.historicalPrices
+			i = hp.index.searchsorted(self.currentDate, side='left')	#closes before today
+			if i < 22: continue
+			closes = hp['Close'].to_numpy(dtype=float)[i - 21:i]
+			prev = closes[-1]
+			if not prev > 0: continue
+			peak = max(self._stop_peak.get(ticker, prev), prev)
+			self._stop_peak[ticker] = peak
+			if ticker in busy: continue
+			if params.stopLossSigma > 0:
+				r = np.diff(np.log(closes[closes > 0]))
+				if len(r) < 10: continue
+				level = peak * max(0.0, 1 - params.stopLossSigma * float(np.std(r, ddof=1)) * np.sqrt(20))
+			else: level = peak * (1 - params.stopLossPct)
+			if prev < level:
+				units = sum(p.units for p in self._positions if p.ticker == ticker and not p.is_sell_pending())
+				if units <= 0: continue
+				self.PlaceSell(ticker=ticker, units=units, price=0, marketOrder=True, expireAfterDays=5, reasonForSale='StopLoss')
+				self._stopped[ticker] = self.currentDate
+				del self._stop_peak[ticker]
+				self._print(f" StopLoss: {FormatDate(self.currentDate)} sell {units} {ticker} at the open (close {prev:.2f} < stop {level:.2f}, peak {peak:.2f})")
 
 	def SwingTrade(self, targetPositions: pd.DataFrame, params: TradeModelParams, riskOff: bool = False):
 		trim = params.swingFraction > 0 and (riskOff or not params.swingRiskOffOnly)
@@ -1070,6 +1186,7 @@ class TradingModel(Portfolio):
 
 	def ProcessDay(self, withIncrement: bool = True, allowWeekEnd: bool = False):
 		# Process current day and increment the current date, allowWeekEnd is for model closing only
+		PricingData.AdvanceTo(self.currentDate)	#12/13/26: chunked price copies (Prices.py) follow the run's date
 		if self.currentDate.weekday() < 5 or allowWeekEnd:
 			active = sorted(self._active_tickers())	#6.18: a fixed order - a set's order changes with Python's hash seed, and the order same-day orders fill in changes results
 			pull_buys = {o.ticker for o in self._pendingBuys if o.tag == 'Pull'}
@@ -1096,6 +1213,9 @@ class TradingModel(Portfolio):
 					if pos.ticker == ticker:
 						pos.latestPrice = sn.Close
 			if self._swings or self._pulls: self._update_swings()	#6.15, 6.17
+			for ticker in active: self._lastUsed[ticker] = self.currentDate
+			self._daysSincePrune += 1
+			if PRICE_PRUNE_IDLE_DAYS and self._daysSincePrune >= PRICE_PRUNE_EVERY: self._PruneIdlePrices()
 		self._update_daily_value()
 		if self.pbar:
 			c = self._total_cash
@@ -1114,6 +1234,13 @@ class TradingModel(Portfolio):
 			else:
 				self.currentDate = self.modelEndDate + pd.offsets.BDay(1) 
 			if self.pbar: self.pbar.update(1)
+			hook = TradingModel.ProgressHook
+			if hook is not None and time.time() - getattr(self, '_lastProgress', 0) >= TradingModel.PROGRESS_SECONDS:
+				self._lastProgress = time.time()
+				span = (self.modelEndDate - self.modelStartDate).days
+				pct = 100.0 * min(1.0, max(0.0, (self.currentDate - self.modelStartDate).days / span)) if span > 0 else 0.0
+				try: hook(self.currentDate, pct)
+				except Exception as e: print(f" ProgressHook failed: {e}")	#progress is only information: never stop a run for it
 
 	#--------------------------------------  Custom value get/set ---------------------------------------
 	def GetCustomValues(self): return self.customValue1, self.customValue2
@@ -1255,6 +1382,15 @@ class ExtensiveTesting:
 			if abs(data.get("swingTriggerZ", 1.5) - 1.5) < 1e-9: data.pop("swingTriggerZ", None)
 			if abs(data.get("swingTriggerSpike", 1.5) - 1.5) < 1e-9: data.pop("swingTriggerSpike", None)
 			if not data.get("swingRiskOffOnly", False): data.pop("swingRiskOffOnly", None)
+		if not data.get("reversalTilt", 0): data.pop("reversalTilt", None)	#6.65: only sent when on
+		for k in ("diversifierDispersionYears", "diversifierDispersionExit"):	#6.67: only sent when on
+			if not data.get(k, 0): data.pop(k, None)
+		if not data.get("extensionTilt", 0):	#6.66: only sent when on
+			for k in ("extensionTilt", "extensionShare", "extensionManiaOnly"): data.pop(k, None)
+		if not data.get("bounceExitSigma", 0):	#6.63 fields: only sent when on
+			for k in ("bounceExitSigma", "bounceExitDays", "bounceExitTrigger"): data.pop(k, None)
+		if not data.get("stopLossSigma", 0) and not data.get("stopLossPct", 0):	#6.62 fields: only sent when on
+			for k in ("stopLossSigma", "stopLossPct", "stopLossCooldown"): data.pop(k, None)
 		if not data.get("pullFraction", 0):	#6.17 fields: only sent when on
 			for k in ("pullFraction", "pullDays", "pullSigma", "pullTriggerZ", "pullTriggerDrop", "pullSkipRiskOff", "pullEntrySigma", "pullFundStretched"): data.pop(k, None)
 		else:	#6.19 fields: only sent when on
@@ -1275,6 +1411,7 @@ class ExtensiveTesting:
 		start_date = data.pop("startDate", None)
 		if "useDatabase" in data: data.setdefault("useStoredPicks", data.pop("useDatabase"))	#renamed 11/18/26; jobs queued by older code
 		for k in ("longHistory", "shortHistory"): data.pop(k, None)	#12/4/26: unused params removed; jobs queued by older code still carry them
+		for k in ("priorDayPicks", "adaptiveDailyVotes"): data.pop(k, None)	#Selection 6.46: fixed code (always on)
 		known = {f.name for f in fields(TradeModelParams) if f.init}
 		unknown = [k for k in data if k not in known]
 		if unknown:
@@ -1320,6 +1457,12 @@ class ExtensiveTesting:
 		if self._verbose: print(f"Worker {self.worker_name}: Successfully claimed job {queue_id}")
 		return queue_id, self._deserialize(params_json)
 		
+	def progress_hook(self, queue_id: int):
+		#12/13/26: a TradingModel.ProgressHook that records a job's progress in its queue row (LastCheckIn, PercentComplete, CurrentDate)
+		sql = f"UPDATE {self.QUEUE_TABLE} SET LastCheckIn = GETDATE(), PercentComplete = :pct, CurrentDate = :d WHERE QueueID = :id"
+		def report(currentDate, pct): self.db.ExecSQL(sql, {"pct": round(float(pct), 1), "d": pd.Timestamp(currentDate).date(), "id": queue_id})
+		return report
+
 	def complete_job(self, queue_id: int):
 		sql = f"DELETE FROM {self.QUEUE_TABLE} WHERE QueueID = :id"
 		self.db.ExecSQL(sql, {"id": queue_id})		
@@ -1344,6 +1487,21 @@ def load_convex_weight_series(db, reEvaluationInterval: int) -> Optional[pd.Seri
 	df.index = pd.to_datetime(df.index)
 	print(f" load_convex_weight_series for reEvaluationInterval {reEvaluationInterval} records {len(df)}")
 	return df["convex_weight"].astype(float)
+
+_tbill_cache = None
+def TBillDailyReturns(index) -> Optional[pd.Series]:
+	"""12/19/26: the 3-month T-bill's daily return (.TBILLTR, RiskOffAssets) on index's days (0 on days it lacks), or None
+	when the series isn't in the database. Loaded once per process."""
+	global _tbill_cache
+	if _tbill_cache is None:
+		try:
+			t = PTADatabase(verbose=False).DataFrameFromSQL("SELECT [Date], [Close] FROM PricesDaily WHERE Ticker = '.TBILLTR' ORDER BY [Date]")
+			_tbill_cache = pd.Series(t['Close'].astype(float).values, index=pd.to_datetime(t['Date'])) if t is not None and len(t) else pd.Series(dtype=float)
+		except Exception: _tbill_cache = pd.Series(dtype=float)
+	if _tbill_cache.empty: return None
+	idx = pd.DatetimeIndex(pd.to_datetime(index))
+	lv = _tbill_cache.reindex(_tbill_cache.index.union(idx)).ffill().reindex(idx)
+	return lv.pct_change().fillna(0)
 
 def analyze_portfolio_performance(df: pd.DataFrame, risk_free_rate: float = 0.0, convex_weight_series: Optional[pd.Series] = None) -> TradeModelPerformanceMetrics:
 	df = df.copy()
@@ -1425,6 +1583,11 @@ def analyze_portfolio_performance(df: pd.DataFrame, risk_free_rate: float = 0.0,
 	dr_std = df['Daily_Return'].std()
 	sharpe = ((df['Daily_Return'].mean() - daily_rf) / dr_std * np.sqrt(CONSTANTS.TRADING_YEAR)) if dr_std != 0 else 0
 	calmar = cagr / abs(mdd_value) if mdd_value != 0 else 0
+	sharpe_tbill = None	#12/19/26: the standard Sharpe, excess over the T-bill's daily return
+	tb = TBillDailyReturns(df.index)
+	if tb is not None:
+		ex = df['Daily_Return'] - tb.values
+		sharpe_tbill = float(ex.mean() / ex.std() * np.sqrt(CONSTANTS.TRADING_YEAR)) if ex.std() > 0 else 0.0
 
 	# --- 6. Convexity / return concentration ---
 	monthly = df['TotalValue'].resample('ME').last().pct_change().dropna()
@@ -1462,6 +1625,7 @@ def analyze_portfolio_performance(df: pd.DataFrame, risk_free_rate: float = 0.0,
 		cagr = cagr,
 		annualized_vol = vol,
 		sharpe_ratio = sharpe,
+		sharpe_tbill = sharpe_tbill,
 		calmar_ratio = calmar,
 		max_drawdown = mdd_value,
 		max_drawdown_start = start_date,

@@ -772,9 +772,11 @@ class PTADatabase:
 		try:
 			if indexAsColumn:
 				df = df.reset_index()
-			if clearExistingData:
+			if clearExistingData:	#12/14/26: clear and insert in ONE transaction, so a failed insert leaves the old rows (it emptied PricesWorkingSet)
 				with self.engine.begin() as conn:
 					conn.execute(text(f"IF OBJECT_ID('{tableName}') IS NOT NULL DELETE FROM {tableName}"))
+					if not df.empty: df.to_sql(tableName, con=conn, schema="dbo", if_exists="append", index=False)
+				return
 			if df.empty:
 				return  # nothing to insert
 			df.to_sql(tableName, con=self.engine, schema="dbo", if_exists="append", index=False)
